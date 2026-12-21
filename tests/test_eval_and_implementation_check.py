@@ -1,0 +1,401 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TICKETS_SCRIPT = ROOT / "skills/manage-tickets/scripts/tickets.py"
+EVAL_INTENT = ROOT / "skills/intent-readiness/scripts/evaluate_intent.py"
+EVAL_SPEC = ROOT / "skills/spec-readiness/scripts/evaluate_spec.py"
+EVAL_PLAN = ROOT / "skills/plan-readiness/scripts/evaluate_plan.py"
+CHECK_IMPL = ROOT / "skills/implementation-check/scripts/check_implementation.py"
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+def env() -> dict[str, str]:
+    base = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("TICKETS_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "TICKETS_STATE_DIR")
+    }
+    return {**base, **GIT_ENV}
+
+
+def git(cwd: Path, *arguments: str) -> str:
+    result = subprocess.run(
+        ["git", *arguments], cwd=cwd, env=env(), text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def run_py(script: Path, cwd: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(script), *arguments],
+        cwd=cwd,
+        env=env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def commit_all(cwd: Path, message: str) -> None:
+    git(cwd, "add", "-A")
+    git(cwd, "commit", "-q", "-m", message)
+
+
+@pytest.fixture()
+def repo(tmp_path: Path) -> Path:
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "main")
+    (main / ".gitignore").write_text(".codex/*\n", encoding="utf-8")
+    (main / "src").mkdir()
+    (main / "tests").mkdir()
+    (main / "src/app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (main / "src/auth.py").write_text("PROTECTED = True\n", encoding="utf-8")
+    (main / "tests/test_app.py").write_text(
+        "def test_add():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n    assert 3 + 3 == 6\n",
+        encoding="utf-8",
+    )
+    (main / "tests/test_legacy.py").write_text("def test_legacy():\n    assert True\n", encoding="utf-8")
+    commit_all(main, "init")
+    return main
+
+
+def test_evaluate_intent_and_spec_emit_sha256(tmp_path: Path) -> None:
+    intent = tmp_path / "intent.md"
+    intent.write_text(
+        "# Intent: Demo\n\nType: Feature\n\n"
+        + "\n\n".join(
+            f"## {h}\n\nConcrete content for {h}."
+            for h in (
+                "Context and Evidence",
+                "User Need and Affected Roles",
+                "Current State",
+                "Desired Outcome",
+                "Expected Behavior",
+                "Key Scenarios",
+                "Scope",
+                "Non-Goals and Must Remain Unchanged",
+                "Acceptance",
+                "Constraints and Guardrails",
+                "Dependencies and Assumptions",
+                "Open Questions",
+                "Human Approval",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res1 = run_py(EVAL_INTENT, tmp_path, str(intent), "--type", "feature")
+    assert res1.returncode == 0, res1.stdout
+    data1 = json.loads(res1.stdout)
+    assert data1["structurally_complete"] is True
+    assert len(data1["artifact_sha256"]) == 64
+
+    intent.write_text(intent.read_text(encoding="utf-8") + "\nUpdated line.\n", encoding="utf-8")
+    data2 = json.loads(run_py(EVAL_INTENT, tmp_path, str(intent), "--type", "feature").stdout)
+    assert data2["artifact_sha256"] != data1["artifact_sha256"]
+
+    spec = tmp_path / "spec.md"
+    spec.write_text(
+        "# Spec: Demo\n\nType: Feature\nIntent: docs/plans/demo/intent.md v1\n\n"
+        + "\n\n".join(
+            f"## {h}\n\n"
+            + (
+                "- `FR-001`: System shall work.\n"
+                if h == "Functional Requirements"
+                else "- `AC-001` verifies `FR-001`: Functional test passes.\n"
+                if h == "Acceptance Scenarios and Evals"
+                else f"Details for {h}."
+            )
+            for h in (
+                "Intent Traceability",
+                "Parent Architecture and Inherited Decisions",
+                "Actors, Roles, and Permissions",
+                "Workflows, States, Errors, and Recovery",
+                "Functional Requirements",
+                "Business Rules",
+                "Data Requirements",
+                "Interfaces and Integrations",
+                "Architecture and Technology Impact",
+                "Agent, Model, Tool, Memory, and HIL Impact",
+                "Security, Privacy, and Compliance",
+                "Non-Functional and Operational Requirements",
+                "Rollout, Migration, and Rollback",
+                "Acceptance Scenarios and Evals",
+                "Decision Register",
+                "Constraints, Dependencies, Assumptions, and Risks",
+                "Requirement Traceability",
+                "Open Decisions",
+                "Human Approval",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spec_res = run_py(EVAL_SPEC, tmp_path, str(spec), "--type", "feature")
+    assert spec_res.returncode == 0, spec_res.stdout
+    spec_data = json.loads(spec_res.stdout)
+    assert spec_data["structurally_complete"] is True
+    assert len(spec_data["artifact_sha256"]) == 64
+
+
+def write_feature_plan_bundle(root: Path, *, include_all_layers: bool = True, prose_write_set: bool = False) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    tasks_dir = root / "plans/tasks"
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    test_body = (
+        "| Layer | Scope | Boundary | Owner | Command |\n"
+        "|---|---|---|---|---|\n"
+        "| Unit | Core math | Isolated | TASK-001 | pytest |\n"
+        "| Functional | FR-001 behavior | Real domain | independent-test | pytest |\n"
+        "| Integration | Module contracts | Real repo | independent-test | pytest |\n"
+        "| Smoke | CLI boot | Minimal runtime | independent-test | python3 -m app |\n"
+        "| E2E | AC-001 flow | Local sandbox | independent-test | pytest -m e2e |\n"
+        "| Regression | Unchanged behavior | Existing suite | Verifying | pytest |\n"
+        if include_all_layers
+        else "Run unit tests only."
+    )
+    plan_sections = []
+    for heading in (
+        "Outcome and Scope",
+        "Current-System Findings",
+        "Implementation Strategy",
+        "Change-Impact Map",
+        "Task Map and Dependencies",
+        "Data, API, Event, and Integration Work",
+        "Security, Permissions, and Tenant Isolation",
+        "Agent, Harness, LLM, Tool, Memory, and HIL Work",
+        "UI and Experience Work",
+        "Tests, Evals, and Evidence",
+        "Integration, Rollout, and Rollback",
+        "Risks, Assumptions, and Human Checkpoints",
+        "Human Checkpoints",
+        "Completion Gate",
+        "Human Approval",
+    ):
+        body = test_body if heading == "Tests, Evals, and Evidence" else f"Details for {heading}."
+        plan_sections.append(f"## {heading}\n\n{body}")
+
+    (root / "plan.md").write_text(
+        "# Feature Execution Plan: Demo\n\n"
+        "ID: FEAT-001\nType: Feature\nStatus: Draft\nVersion: 0.1\n"
+        "Specification: docs/plans/demo/spec.md\nSpecification version: 1.0\n"
+        "Base revision: abc1234\n\n"
+        + "\n\n".join(plan_sections)
+        + "\n",
+        encoding="utf-8",
+    )
+
+    write_set = "various backend components" if prose_write_set else "`src/app.py`, `tests/test_new.py`"
+    (tasks_dir / "TASK-001-core.md").write_text(
+        f"""# Task Plan: Core
+
+ID: TASK-001
+Status: READY FOR AGENT
+Parent: FEAT-001
+Requirements: FR-001
+Depends on: None
+Parallel group: None
+Parallelization class: Sequential
+Primary engineer: Alice
+Agent role/runtime: Builder (Codex)
+Agent collaboration pattern: Builder-verifier
+Agent execution size: Small
+Expected agent cycles: 1
+Execution location: Local
+Repository: demo
+Base revision: abc1234
+Branch: feat/demo
+Worktree: ../wt-demo
+Expected write set: {write_set}
+Protected files/surfaces: `src/auth.py`
+Shared contracts: None
+Delegation level: D3
+Monitoring level: M1
+Supervision units: 1
+Overnight-safe: Yes
+Integration target/owner: main / Alice
+Human checkpoint: None
+
+## Objective
+
+Implement FR-001 cleanly.
+
+## Execution Context
+
+Grounded in src/app.py.
+
+## Implementation Boundary
+
+- Must change: src/app.py
+- May change: tests/test_new.py
+- Must not change: src/auth.py
+
+## Planned Steps
+
+1. Update src/app.py.
+2. Add tests/test_new.py and run pytest.
+
+## Tests and Evals
+
+- Test files to add/update: `tests/test_new.py`
+- Test layers & real/mock boundary: Unit and Functional against real domain module
+- Commands: `pytest tests/test_new.py`
+- Required cases: primary, edge, failure
+- Deferred to Verifying (independent-test): Smoke and E2E
+- Pass thresholds: exit code 0
+
+## Completion Evidence
+
+Passing pytest output.
+
+## Stop Conditions
+
+Any auth change required.
+
+## Risks and Escalation
+
+Escalate to Alice.
+
+## Required Handoff
+
+Execution report.
+""",
+        encoding="utf-8",
+    )
+
+
+def test_evaluate_plan_checks_test_boundaries_and_hashes(tmp_path: Path) -> None:
+    good = tmp_path / "good"
+    write_feature_plan_bundle(good, include_all_layers=True, prose_write_set=False)
+    res_good = run_py(EVAL_PLAN, tmp_path, str(good), "--type", "feature")
+    assert res_good.returncode == 0, res_good.stdout
+    data_good = json.loads(res_good.stdout)
+    assert data_good["structurally_complete"] is True
+    assert data_good["missing_test_layers"] == []
+    assert len(data_good["bundle_sha256"]) == 64
+    assert len(data_good["artifact_hashes"]) == 2
+
+    bad_layers = tmp_path / "bad-layers"
+    write_feature_plan_bundle(bad_layers, include_all_layers=False, prose_write_set=True)
+    res_bad = run_py(EVAL_PLAN, tmp_path, str(bad_layers), "--type", "feature")
+    assert res_bad.returncode == 1
+    data_bad = json.loads(res_bad.stdout)
+    assert "smoke" in data_bad["missing_test_layers"]
+    assert "functional" in data_bad["missing_test_layers"]
+    assert any("concrete paths or globs" in issue for issue in data_bad["task_issues"]["TASK-001"])
+
+
+def test_check_implementation_clean_and_drift_detection(repo: Path) -> None:
+    # Create Ticket and approved Intent / Spec / Plan
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "new", "demo-feat", "--title", "Demo")
+    plan_dir = repo / "docs/plans/demo-feat"
+    (plan_dir / "intent.md").write_text("# Intent\n\nDesired outcome: Add multiply.\n", encoding="utf-8")
+    (plan_dir / "spec.md").write_text(
+        "# Spec\n\n- `FR-001`: Provide multiply.\n- `DEC-001`: Keep pure function in src/app.py.\n"
+        "- `AC-001` verifies `FR-001`: multiply(2, 3) == 6.\n",
+        encoding="utf-8",
+    )
+    write_feature_plan_bundle(plan_dir, include_all_layers=True, prose_write_set=False)
+    (repo / "REVIEW.md").write_text("# Review rules\n\nNo secrets.\n", encoding="utf-8")
+    commit_all(repo, "approve docs")
+    base_sha = git(repo, "rev-parse", "HEAD")
+
+    res_m = run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "mandate",
+        "demo-feat",
+        "--doc",
+        "docs/plans/demo-feat/intent.md",
+        "--doc",
+        "docs/plans/demo-feat/spec.md",
+        "--doc",
+        "docs/plans/demo-feat/plan.md",
+        "--task",
+        "TASK-001",
+        "--base",
+        base_sha,
+    )
+    assert res_m.returncode == 0, res_m.stderr
+    commit_all(repo, "record mandate")
+
+    # Save a local independent-test report under .codex/tickets/reviews/
+    reviews_dir = repo / ".codex/tickets/reviews"
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    test_report = reviews_dir / "demo-feat-test-abc12345.md"
+    test_report.write_text("# Test report\nPASS\n", encoding="utf-8")
+
+    # Clean implementation within Expected write set
+    (repo / "src/app.py").write_text(
+        "def add(a, b):\n    return a + b\n\ndef multiply(a, b):\n    return a * b\n",
+        encoding="utf-8",
+    )
+    (repo / "tests/test_new.py").write_text("def test_multiply():\n    assert 2 * 3 == 6\n", encoding="utf-8")
+    commit_all(repo, "implement TASK-001")
+
+    clean_res = run_py(CHECK_IMPL, repo, "demo-feat", "--project-root", str(repo), "--strict")
+    assert clean_res.returncode == 0, clean_res.stdout + clean_res.stderr
+    clean = json.loads(clean_res.stdout)
+    assert clean["mode"] == "full"
+    assert clean["has_hard_flags"] is False
+    assert clean["mandate_doc_drift"] == []
+    assert clean["boundaries"]["unplanned_files"] == []
+    assert clean["boundaries"]["protected_surface_hits"] == []
+    assert clean["spec_id_inventory"] == {"AC": ["AC-001"], "DEC": ["DEC-001"], "FR": ["FR-001"]}
+    assert "TASK-001" in clean["plan_id_inventory"]["TASK"]
+    assert clean["artifacts"]["review_md"].endswith("REVIEW.md")
+    assert str(test_report) in clean["local_reviews"]["existing_reports"]
+
+    # Now introduce all deterministic drift violations:
+    # 1. Silent post-approval edit to spec.md
+    (plan_dir / "spec.md").write_text("# Spec tampered\n", encoding="utf-8")
+    # 2. Protected surface edit
+    (repo / "src/auth.py").write_text("PROTECTED = False\n", encoding="utf-8")
+    # 3. Unplanned file outside Expected write set
+    (repo / "src/extra.py").write_text("X = 1\n", encoding="utf-8")
+    # 4. Deleted existing test file
+    (repo / "tests/test_legacy.py").unlink()
+    # 5. Weakened existing test file (net line loss)
+    (repo / "tests/test_app.py").write_text("def test_add():\n    assert True\n", encoding="utf-8")
+
+    dirty_res = run_py(CHECK_IMPL, repo, "demo-feat", "--project-root", str(repo), "--strict")
+    assert dirty_res.returncode == 1
+    dirty = json.loads(dirty_res.stdout)
+    assert dirty["has_hard_flags"] is True
+    assert any(item["path"].endswith("spec.md") and item["status"] == "modified" for item in dirty["mandate_doc_drift"])
+    assert any(hit["path"] == "src/auth.py" for hit in dirty["boundaries"]["protected_surface_hits"])
+    assert "src/extra.py" in dirty["boundaries"]["unplanned_files"]
+    assert "tests/test_legacy.py" in dirty["tests"]["deleted_test_files"]
+    assert any(item["path"] == "tests/test_app.py" for item in dirty["tests"]["test_files_with_net_line_loss"])
+
+    # Task-focused mode
+    task_res = run_py(CHECK_IMPL, repo, "demo-feat", "--project-root", str(repo), "--task", "TASK-001")
+    assert task_res.returncode == 0
+    assert json.loads(task_res.stdout)["mode"] == "task"
+
+    # Fix mode
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "new", "fix-bug", "--title", "Fix", "--kind", "fix")
+    fix_res = run_py(CHECK_IMPL, repo, "fix-bug", "--project-root", str(repo))
+    assert fix_res.returncode == 0
+    assert json.loads(fix_res.stdout)["mode"] == "fix"

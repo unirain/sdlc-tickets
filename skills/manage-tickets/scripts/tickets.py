@@ -63,7 +63,12 @@ EVENT_TYPES = (
     "integrated",
     "handoff",
     "decision",
+    "verification",
 )
+VERIFY_VERDICTS = ("pass", "pass-with-followups", "fail-rework", "fail-drift")
+PASSING_VERDICTS = ("pass", "pass-with-followups")
+VERIFY_SCOPES = ("full", "task", "fix")
+EVALUATOR_MODES = ("isolated-subagent", "standalone-session", "self-check-fallback")
 TICKET_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{1,79}")
 EVENT_FILE_PATTERN = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{6,12}\.json")
 SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -490,6 +495,10 @@ def empty_ticket(ticket_id: str) -> dict[str, Any]:
         "tasks": {},
         "followups": {},
         "decisions": [],
+        "verifications": [],
+        "latest_verification": None,
+        "verification_status": "unverified",
+        "verification_stale_reason": "",
         "summary": "",
         "next_steps": [],
         "blockers": [],
@@ -533,6 +542,18 @@ def describe_event(event: dict[str, Any]) -> str:
         return f"Handoff: {data.get('summary', '')}"
     if kind == "decision":
         return f"Decision: {data.get('text', '')}"
+    if kind == "verification":
+        scope = data.get("scope") or "full"
+        task = f" {data['task']}" if data.get("task") else ""
+        commit = (data.get("commit") or "")[:8]
+        mode = data.get("evaluator_mode") or ""
+        note = f" — {data['note']}" if data.get("note") else ""
+        parts = [f"Verification ({scope}{task}) → {data.get('verdict')}"]
+        if mode:
+            parts.append(f"[{mode}]")
+        if commit:
+            parts.append(commit)
+        return " ".join(parts) + note
     return kind
 
 
@@ -548,6 +569,11 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
     )
     for record in ordered:
         event = record.event
+        order_key = (
+            event["at"],
+            event.get("seq") if isinstance(event.get("seq"), int) else 0,
+            event["id"],
+        )
         ticket = tickets.setdefault(event["ticket"], empty_ticket(event["ticket"]))
         data = event["data"]
         kind = event["type"]
@@ -579,6 +605,7 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
             ticket["phase_history"].append({"phase": data.get("phase"), "at": event["at"]})
         elif kind == "mandate":
             ticket["mandate"] = {**data, "at": event["at"]}
+            ticket["_last_work_change"] = (order_key, "mandate")
             for task in data.get("tasks") or []:
                 ticket["tasks"].setdefault(task, {"status": "Todo", "at": event["at"], "note": ""})
         elif kind == "branch":
@@ -602,6 +629,7 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
                 "commit": data.get("commit") or "",
                 "branch": event.get("branch"),
             }
+            ticket["_last_work_change"] = (order_key, "task")
         elif kind == "followup":
             fu = ticket["followups"].setdefault(data["fu"], {"title": "", "status": "Open"})
             if data.get("action") == "open":
@@ -623,6 +651,22 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
             ticket["blockers"] = data.get("blockers") or []
         elif kind == "decision":
             ticket["decisions"].append({"at": event["at"], "text": data.get("text", "")})
+        elif kind == "verification":
+            ticket["verifications"].append(
+                {
+                    "id": event["id"],
+                    "at": event["at"],
+                    "verdict": data.get("verdict"),
+                    "scope": data.get("scope") or "full",
+                    "task": data.get("task") or "",
+                    "evaluator_mode": data.get("evaluator_mode") or "",
+                    "commit": data.get("commit") or "",
+                    "report": data.get("report") or "",
+                    "note": data.get("note") or "",
+                    "branch": event.get("branch"),
+                    "_order": order_key,
+                }
+            )
 
     for ticket in tickets.values():
         ticket["uncommitted"] = sorted(set(ticket["uncommitted"]))
@@ -649,9 +693,102 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
     return tickets
 
 
+def is_ledger_event_path(relative: str) -> bool:
+    norm = relative.lstrip("./")
+    if norm.startswith(".codex/"):
+        return True
+    return event_file_key(norm) is not None
+
+
+def git_non_event_change_after(ctx: Context, verified_commit: str, target_ref: str) -> str | None:
+    commits_raw = (
+        git_out(ctx.root, "log", "--ancestry-path", "--no-merges", "--format=%H", f"{verified_commit}..{target_ref}")
+        or ""
+    )
+    for sha in commits_raw.splitlines():
+        sha = sha.strip()
+        if not sha:
+            continue
+        files_raw = git_out(ctx.root, "diff-tree", "--no-commit-id", "--name-only", "-r", sha) or ""
+        non_events = [line.strip() for line in files_raw.splitlines() if line.strip() and not is_ledger_event_path(line.strip())]
+        if non_events:
+            return f"code modified in commit {sha[:8]} after verification"
+    return None
+
+
+def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
+    verifications = ticket["verifications"]
+    last_work_change = ticket.pop("_last_work_change", None)
+    if not verifications:
+        ticket["latest_verification"] = None
+        ticket["verification_status"] = "unverified"
+        ticket["verification_stale_reason"] = ""
+        return
+
+    ticket_wide = [item for item in verifications if item.get("scope") != "task"]
+    chosen = ticket_wide[-1] if ticket_wide else verifications[-1]
+    chosen_order = chosen.get("_order")
+    for item in verifications:
+        item.pop("_order", None)
+    ticket["latest_verification"] = chosen
+
+    if not ticket_wide:
+        ticket["verification_status"] = "task-only"
+        ticket["verification_stale_reason"] = "only task-scoped verification recorded"
+        return
+
+    verdict = chosen.get("verdict")
+    if verdict not in PASSING_VERDICTS:
+        ticket["verification_status"] = "failed"
+        ticket["verification_stale_reason"] = f"latest verification verdict is {verdict}"
+        return
+
+    stale_reason = ""
+    if last_work_change and chosen_order and last_work_change[0] > chosen_order:
+        stale_reason = f"{last_work_change[1]} event recorded after verification"
+    elif ctx.is_git and chosen.get("commit"):
+        commit = chosen["commit"]
+        verified_full = git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}")
+        if verified_full:
+            target_ref: str | None = None
+            if git(ctx.root, "merge-base", "--is-ancestor", verified_full, "HEAD").returncode == 0:
+                target_ref = "HEAD"
+            else:
+                v_branch = chosen.get("branch")
+                if (
+                    v_branch
+                    and git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"refs/heads/{v_branch}") is not None
+                    and git(ctx.root, "merge-base", "--is-ancestor", verified_full, v_branch).returncode == 0
+                ):
+                    target_ref = v_branch
+            if target_ref:
+                stale_reason = git_non_event_change_after(ctx, verified_full, target_ref) or ""
+            if not stale_reason and target_ref == "HEAD":
+                dirty_tracked = (
+                    (git_out(ctx.root, "diff", "--name-only", "HEAD") or "").splitlines()
+                    + (git_out(ctx.root, "diff", "--cached", "--name-only") or "").splitlines()
+                )
+                dirty_code = [path.strip() for path in dirty_tracked if path.strip() and not is_ledger_event_path(path.strip())]
+                if dirty_code:
+                    stale_reason = "uncommitted code changes in working tree after verification"
+
+    if stale_reason:
+        ticket["verification_status"] = "stale"
+        ticket["verification_stale_reason"] = stale_reason
+    elif verdict == "pass-with-followups":
+        ticket["verification_status"] = "verified-with-followups"
+        ticket["verification_stale_reason"] = ""
+    else:
+        ticket["verification_status"] = "verified"
+        ticket["verification_stale_reason"] = ""
+
+
 def load_tickets(ctx: Context, *, include_branches: bool = True) -> tuple[dict[str, dict[str, Any]], Ledger]:
     ledger = collect_ledger(ctx, include_branches=include_branches)
-    return fold_ledger(ledger), ledger
+    tickets = fold_ledger(ledger)
+    for ticket in tickets.values():
+        evaluate_ticket_verification(ctx, ticket)
+    return tickets, ledger
 
 
 def require_ticket(tickets: dict[str, dict[str, Any]], ticket_id: str) -> dict[str, Any]:
@@ -775,14 +912,34 @@ READINESS_BY_PHASE = {
 }
 
 
+def next_skill_for_phase(kind: str | None, phase: str | None) -> str | None:
+    if kind == "feature" and phase in READINESS_BY_PHASE:
+        return READINESS_BY_PHASE[phase][0]
+    if phase == "Verifying":
+        return "implementation-check"
+    return None
+
+
 def phase_guidance(ticket_id: str, kind: str | None, phase: str | None) -> str | None:
-    if kind != "feature" or phase not in READINESS_BY_PHASE:
-        return None
-    skill, doc = READINESS_BY_PHASE[phase]
-    return (
-        f"Phase gate (feature · {phase}): run `{skill}` to produce "
-        f"`docs/plans/{ticket_id}/{doc}` and obtain human approval before coding."
-    )
+    if kind == "feature" and phase in READINESS_BY_PHASE:
+        skill, doc = READINESS_BY_PHASE[phase]
+        return (
+            f"Phase gate (feature · {phase}): run `{skill}` to produce "
+            f"`docs/plans/{ticket_id}/{doc}`, evaluate independently via `readiness-eval`, "
+            "and obtain human approval before coding."
+        )
+    if phase == "Verifying":
+        if kind == "feature":
+            return (
+                f"Phase gate (feature · Verifying): run `independent-test` (for planned outer-loop "
+                f"tests) then pure read-only `implementation-check` for `{ticket_id}`, record `verify`, "
+                "and obtain human acceptance before `integrate` / `Done`."
+            )
+        return (
+            f"Verification check ({kind or 'fix'} · Verifying): run lightweight `implementation-check` "
+            f"(and `independent-test` if regression coverage is needed) for `{ticket_id}` and record `verify` before `Done`."
+        )
+    return None
 
 
 def cmd_new(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
@@ -816,8 +973,9 @@ def cmd_new(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "files": [str(ticket_file.relative_to(ctx.root)), created["_path"], phase_event["_path"]],
     }
     guidance = phase_guidance(ticket_id, args.kind, phase)
-    if guidance:
-        result["next_skill"] = READINESS_BY_PHASE[phase][0]
+    next_skill = next_skill_for_phase(args.kind, phase)
+    if guidance and next_skill:
+        result["next_skill"] = next_skill
         result["guidance"] = guidance
     if args.attach:
         result["binding"] = attach(ctx, ticket_id, args.session, args.first_request or "", "new")
@@ -827,6 +985,7 @@ def cmd_new(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
 def cmd_phase(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     tickets, _ = load_tickets(ctx)
     ticket = require_ticket(tickets, args.ticket_id)
+    warnings: list[str] = []
     if args.phase == "Done":
         open_tasks = [
             task_id
@@ -838,6 +997,24 @@ def cmd_phase(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
                 "Cannot mark Done with open tasks "
                 f"{open_tasks} or follow-ups {ticket['open_followups']}; finish them or pass --force"
             )
+        v_status = ticket.get("verification_status", "unverified")
+        v_reason = ticket.get("verification_stale_reason", "")
+        passed = v_status in ("verified", "verified-with-followups")
+        if not passed:
+            detail = f" ({v_reason})" if v_reason else ""
+            if ticket.get("kind") == "feature":
+                if not args.force:
+                    raise TicketError(
+                        f"Cannot mark feature ticket {ticket['id']} Done without a fresh passing "
+                        f"implementation-check verification (status: {v_status}{detail}); "
+                        "run `implementation-check` and record `verify`, or pass --force to waive"
+                    )
+                warnings.append(f"Waived verification gate with --force (status: {v_status}{detail})")
+            else:
+                warnings.append(
+                    f"Marked {ticket.get('kind') or 'fix'} ticket Done without a fresh passing "
+                    f"verification (status: {v_status}{detail}); consider running lightweight implementation-check"
+                )
     event = write_event(
         ctx,
         ticket["id"],
@@ -845,7 +1022,15 @@ def cmd_phase(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         {"phase": args.phase, "reason": clean_text(args.reason, "reason")},
         args.at,
     )
-    return {"ticket": ticket["id"], "phase": args.phase, "file": event["_path"]}
+    result: dict[str, Any] = {"ticket": ticket["id"], "phase": args.phase, "file": event["_path"]}
+    guidance = phase_guidance(ticket["id"], ticket.get("kind"), args.phase)
+    next_skill = next_skill_for_phase(ticket.get("kind"), args.phase)
+    if guidance and next_skill:
+        result["next_skill"] = next_skill
+        result["guidance"] = guidance
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def doc_fingerprint(ctx: Context, raw_path: str) -> dict[str, Any]:
@@ -983,6 +1168,49 @@ def cmd_decision(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     return {"ticket": ticket["id"], "file": event["_path"]}
 
 
+def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    tickets, _ = load_tickets(ctx)
+    ticket = require_ticket(tickets, args.ticket_id)
+    scope = args.scope
+    if not scope:
+        if args.task:
+            scope = "task"
+        elif ticket.get("kind") == "fix":
+            scope = "fix"
+        else:
+            scope = "full"
+    commit = clean_text(args.commit, "commit")
+    if not commit and ctx.is_git:
+        commit = git_out(ctx.root, "rev-parse", "HEAD") or ""
+    mandate_docs = [
+        {"path": doc.get("path", ""), "sha256": doc.get("sha256", "")}
+        for doc in (ticket.get("mandate") or {}).get("docs", [])
+    ]
+    data: dict[str, Any] = {
+        "verdict": args.verdict,
+        "scope": scope,
+        "task": clean_text(args.task, "task"),
+        "evaluator_mode": args.evaluator_mode,
+        "commit": commit,
+        "report": clean_text(args.report, "report"),
+        "note": clean_text(args.note, "note"),
+        "mandate_docs": mandate_docs,
+    }
+    event = write_event(ctx, ticket["id"], "verification", data, args.at)
+    warnings: list[str] = []
+    if args.evaluator_mode == "self-check-fallback":
+        warnings.append("Recorded verification using self-check-fallback (NOT independently verified)")
+    return {
+        "ticket": ticket["id"],
+        "verdict": args.verdict,
+        "scope": scope,
+        "evaluator_mode": args.evaluator_mode,
+        "commit": commit,
+        "file": event["_path"],
+        "warnings": warnings,
+    }
+
+
 def attach(
     ctx: Context, ticket_id: str, explicit_session: str | None, first_request: str, decision: str
 ) -> dict[str, Any]:
@@ -1027,8 +1255,9 @@ def cmd_attach(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "previous_assignment": previous[0] if previous else None,
     }
     guidance = phase_guidance(ticket["id"], ticket.get("kind"), ticket.get("phase"))
-    if guidance:
-        result["next_skill"] = READINESS_BY_PHASE[ticket["phase"]][0]
+    next_skill = next_skill_for_phase(ticket.get("kind"), ticket.get("phase"))
+    if guidance and next_skill:
+        result["next_skill"] = next_skill
         result["guidance"] = guidance
     return result
 
@@ -1107,6 +1336,7 @@ def ticket_digest(ticket: dict[str, Any]) -> dict[str, Any]:
             "task_total",
             "open_followups",
             "active_branches",
+            "verification_status",
             "summary",
             "next_steps",
             "blockers",
@@ -1225,6 +1455,21 @@ def markdown_ticket(ticket: dict[str, Any], assignment: dict[str, Any] | None) -
         lines += ["", "## Follow-ups"]
         for fu_id, fu in sorted(ticket["followups"].items()):
             lines.append(f"- {fu_id} [{fu['status']}] {fu['title']}")
+    if ticket["verifications"]:
+        latest = ticket["latest_verification"]
+        status = ticket["verification_status"]
+        stale = f" ({ticket['verification_stale_reason']})" if ticket["verification_stale_reason"] else ""
+        lines += [
+            "",
+            f"## Verification ({status}{stale})",
+            f"- Latest: `{latest['verdict']}` ({latest['scope']}"
+            + (f" {latest['task']}" if latest.get("task") else "")
+            + f", mode: {latest.get('evaluator_mode') or '?'}, commit: {(latest.get('commit') or '?')[:8]})",
+        ]
+        if latest.get("report"):
+            lines.append(f"- Local report: `{latest['report']}`")
+        if latest.get("note"):
+            lines.append(f"- Note: {latest['note']}")
     if ticket["summary"] or ticket["next_steps"] or ticket["blockers"]:
         lines += ["", "## Latest milestone handoff", ticket["summary"] or "(none)"]
         lines += [f"- Next: {step}" for step in ticket["next_steps"]]
@@ -1744,6 +1989,21 @@ def build_parser() -> argparse.ArgumentParser:
     decision.add_argument("text")
     add_at(decision)
 
+    verify = sub.add_parser("verify", help="Record an implementation-check verification verdict.")
+    verify.add_argument("ticket_id")
+    verify.add_argument("--verdict", choices=VERIFY_VERDICTS, required=True)
+    verify.add_argument("--scope", choices=VERIFY_SCOPES)
+    verify.add_argument("--task", help="Task ID when recording a task-scoped check.")
+    verify.add_argument(
+        "--evaluator-mode",
+        choices=EVALUATOR_MODES,
+        default="isolated-subagent",
+    )
+    verify.add_argument("--commit", help="Verified commit SHA (defaults to current HEAD).")
+    verify.add_argument("--report", help="Local report path under .codex/tickets/reviews/.")
+    verify.add_argument("--note")
+    add_at(verify)
+
     doctor = sub.add_parser("doctor", help="Check ledger integrity and worktree cleanup safety.")
     doctor.add_argument("--before-cleanup", metavar="WORKTREE")
 
@@ -1770,6 +2030,7 @@ COMMANDS = {
     "followup": cmd_followup,
     "integrate": cmd_integrate,
     "decision": cmd_decision,
+    "verify": cmd_verify,
     "attach": cmd_attach,
     "detach": cmd_detach,
     "handoff": cmd_handoff,

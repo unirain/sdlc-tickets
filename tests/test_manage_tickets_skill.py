@@ -234,6 +234,9 @@ def test_followups_and_done_guard(repo: Path) -> None:
     ok(repo, "task", "feat-f", "TASK-001", "--status", "Done")
     ok(repo, "followup", "feat-f", "--close", "FU-001")
     ok(repo, "followup", "feat-f", "--close", "FU-002", "--note", "won't do")
+    unverified = run(repo, "phase", "feat-f", "Done")
+    assert unverified.returncode == 2 and "implementation-check" in unverified.stderr
+    ok(repo, "verify", "feat-f", "--verdict", "pass", "--note", "Verified cleanly")
     ok(repo, "phase", "feat-f", "Done")
     assert tickets(repo)["feat-f"]["phase"] == "Done"
     assert "feat-f" not in {item["id"] for item in ok(repo, "list", "--json")["tickets"]}
@@ -437,10 +440,19 @@ def test_plugin_bundle_and_project_installer(repo: Path) -> None:
         "intent-readiness",
         "spec-readiness",
         "plan-readiness",
+        "readiness-eval",
+        "independent-test",
+        "implementation-check",
         "commit-code-changes",
         "board",
     ):
         assert (ROOT / "skills" / skill / "SKILL.md").is_file()
+    for agent_file in (
+        "readiness-evaluator.md",
+        "independent-tester.md",
+        "implementation-checker.md",
+    ):
+        assert (ROOT / "agents" / agent_file).is_file()
     assert (ROOT / "rules/AGENTS.md").is_file()
 
     agy_config = json.loads(PLUGIN_HOOKS.read_text(encoding="utf-8"))
@@ -461,6 +473,10 @@ def test_plugin_bundle_and_project_installer(repo: Path) -> None:
     assert (plugin_dir / "plugin.json").is_file()
     assert (plugin_dir / "hooks.json").is_file()
     assert (plugin_dir / "skills/manage-tickets/scripts/tickets.py").is_file()
+    assert (plugin_dir / "skills/readiness-eval/SKILL.md").is_file()
+    assert (plugin_dir / "skills/independent-test/SKILL.md").is_file()
+    assert (plugin_dir / "skills/implementation-check/scripts/check_implementation.py").is_file()
+    assert (plugin_dir / "agents/implementation-checker.md").is_file()
 
     codex_hooks = json.loads((repo / ".codex/hooks.json").read_text(encoding="utf-8"))
     for hook_name in ("PreCompact", "SessionStart"):
@@ -521,3 +537,86 @@ def test_claude_code_plugin_bundle() -> None:
         command = hooks[name][0]["hooks"][0]["command"]
         assert "${CLAUDE_PLUGIN_ROOT}" in command
         assert command.endswith("hook --runtime claude")
+
+
+def test_verifying_gate_staleness_and_fix_soft_warning(repo: Path, tmp_path: Path) -> None:
+    ok(repo, "new", "feat-v", "--title", "Verify gate", "--attach", "--session", "sv-1")
+    ok(repo, "mandate", "feat-v", "--task", "TASK-001")
+    commit_all(repo, "ticket created")
+
+    worktree = add_worktree(repo, "feat/v")
+    ok(worktree, "branch", "feat-v", "--task", "TASK-001")
+    (worktree / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    ok(worktree, "task", "feat-v", "TASK-001", "--status", "Done")
+    verifying = ok(worktree, "phase", "feat-v", "Verifying")
+    assert verifying["next_skill"] == "implementation-check"
+    assert "independent-test" in verifying["guidance"]
+    commit_all(worktree, "implement TASK-001")
+
+    # Task-scoped verification alone does not satisfy full feature Done gate.
+    ok(worktree, "verify", "feat-v", "--verdict", "pass", "--scope", "task", "--task", "TASK-001")
+    assert tickets(worktree)["feat-v"]["verification_status"] == "task-only"
+    assert run(worktree, "phase", "feat-v", "Done").returncode == 2
+
+    # Failing full verification blocks Done.
+    ok(worktree, "verify", "feat-v", "--verdict", "fail-drift", "--note", "Bypassed DEC-001")
+    assert tickets(worktree)["feat-v"]["verification_status"] == "failed"
+    failed_done = run(worktree, "phase", "feat-v", "Done")
+    assert failed_done.returncode == 2 and "failed" in failed_done.stderr
+
+    # Passing full verification stays fresh across committing the event AND merging into main!
+    ok(
+        worktree,
+        "verify",
+        "feat-v",
+        "--verdict",
+        "pass",
+        "--evaluator-mode",
+        "isolated-subagent",
+        "--report",
+        ".codex/tickets/reviews/feat-v-check-12345678.md",
+        "--note",
+        "All checks passed",
+    )
+    commit_all(worktree, "record passing verification event")
+    assert tickets(worktree)["feat-v"]["verification_status"] == "verified"
+
+    # Unrelated commit on main before merging feat/v must NOT invalidate feat/v's verification.
+    (repo / "unrelated.txt").write_text("main moved\n", encoding="utf-8")
+    commit_all(repo, "unrelated main commit")
+    git(repo, "merge", "-q", "--no-ff", "feat/v", "-m", "merge feat/v")
+    ok(repo, "integrate", "feat-v", "--branch", "feat/v")
+    commit_all(repo, "record integrate")
+    assert tickets(repo)["feat-v"]["verification_status"] == "verified"
+
+    # Editing tracked code after verification makes it stale (both uncommitted and committed).
+    (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    assert tickets(repo)["feat-v"]["verification_status"] == "stale"
+    assert run(repo, "phase", "feat-v", "Done").returncode == 2
+    commit_all(repo, "post-verify code edit")
+    stale_ticket = tickets(repo)["feat-v"]
+    assert stale_ticket["verification_status"] == "stale"
+    assert run(repo, "phase", "feat-v", "Done").returncode == 2
+
+    # Re-verifying at the new commit unblocks Done, and board renders verification info.
+    ok(repo, "verify", "feat-v", "--verdict", "pass-with-followups", "--note", "Re-verified")
+    commit_all(repo, "re-verify")
+    assert tickets(repo)["feat-v"]["verification_status"] == "verified-with-followups"
+    board_out = tmp_path / "verify-board.html"
+    board_json = tmp_path / "verify-board.json"
+    ok(repo, "board", "--output", str(board_out), "--json-output", str(board_json))
+    assert "verified-with-followups" in board_out.read_text(encoding="utf-8")
+    assert json.loads(board_json.read_text())["tickets"][0]["verification_status"] == "verified-with-followups"
+    ok(repo, "phase", "feat-v", "Done")
+    assert tickets(repo)["feat-v"]["phase"] == "Done"
+
+    # Feature Done can be explicitly waived with --force.
+    ok(repo, "new", "feat-waive", "--title", "Waived")
+    waived = ok(repo, "phase", "feat-waive", "Done", "--force")
+    assert waived["phase"] == "Done" and any("--force" in w for w in waived.get("warnings", []))
+
+    # Fix ticket is warned, never blocked, when marked Done without verification.
+    ok(repo, "new", "fix-soft", "--title", "Small fix", "--kind", "fix")
+    fix_done = ok(repo, "phase", "fix-soft", "Done")
+    assert fix_done["phase"] == "Done"
+    assert any("without a fresh passing verification" in w for w in fix_done.get("warnings", []))

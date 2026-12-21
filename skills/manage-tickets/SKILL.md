@@ -12,8 +12,9 @@ A **Ticket** is one durable line of work — normally one `docs/plans/<ticket-id
 | Concept | Meaning | Where |
 |---|---|---|
 | Ticket | Durable work item; id = folder slug; `feature` or `fix` | `docs/plans/<id>/ticket.md` (Git) |
-| Event | Immutable fact, one file each: `created`, `phase`, `mandate`, `branch`, `task`, `followup`, `integrated`, `handoff`, `decision` | `docs/plans/<id>/ticket-events/*.json` (Git) |
+| Event | Immutable fact, one file each: `created`, `phase`, `mandate`, `branch`, `task`, `followup`, `integrated`, `handoff`, `decision`, `verification` | `docs/plans/<id>/ticket-events/*.json` (Git) |
 | Mandate | Approved docs (path + sha256 + status), authorized TASKs, base revision | `mandate` event |
+| Review report | Local detailed eval/test/audit reports (never committed) | `.codex/tickets/reviews/` (local, shared) |
 | Follow-up | Small fix attached to a Ticket (`FU-001`), no new folder | `followup` event |
 | Assignment | One session's working handoff on a Ticket | `.codex/tickets/assignments/` (local, shared) |
 | Binding | Which Ticket this session works on (`attach` / `new` / none) | `.codex/tickets/sessions/` (local, shared) |
@@ -47,18 +48,20 @@ Before changing code or docs:
 
 ## 2. Phase-driven SDLC workflow
 
-`manage-tickets` and the three readiness skills form one unified workflow: the Ticket is the lifecycle spine, and each pre-execution phase invokes its matching readiness skill before moving forward.
+`manage-tickets`, the readiness skills (`intent-readiness`, `spec-readiness`, `plan-readiness`), the independent evaluator (`readiness-eval`), and the verification skills (`independent-test`, `implementation-check`) form one unified closed-loop workflow:
 
 | Ticket kind & phase | Next action / skill | Gate to advance |
 |---|---|---|
-| `feature` · `Intent` | Invoke [intent-readiness](../intent-readiness/SKILL.md) → `docs/plans/<id>/intent.md` | Human approves intent → `phase <id> Spec` + `mandate <id> --doc docs/plans/<id>/intent.md` |
-| `feature` · `Spec` | Invoke [spec-readiness](../spec-readiness/SKILL.md) → `docs/plans/<id>/spec.md` | Human approves spec → `phase <id> Plan` + `mandate <id> --doc ...intent.md --doc ...spec.md` |
-| `feature` · `Plan` | Invoke [plan-readiness](../plan-readiness/SKILL.md) → `docs/plans/<id>/plan.md` | Human approves plan → `phase <id> Executing` + `mandate <id> --doc ...spec.md --doc ...plan.md --task ...` |
-| `feature` · `Executing` | Open worktree/branch (`branch`), execute authorized TASKs within Mandate | Commit `task` events with code → `phase <id> Verifying` |
-| `fix` (starts `Executing`) or open `followup` | Skip readiness skills; implement and verify directly | Close `followup` or `integrate` + `phase <id> Done` |
-| `Verifying` → `Done` | Acceptance / UAT, merge into `main`, run `integrate` | `phase <id> Done` (rejects open tasks/follow-ups unless `--force`) |
+| `feature` · `Intent` | Invoke [intent-readiness](../intent-readiness/SKILL.md) → [readiness-eval](../readiness-eval/SKILL.md) (clean context) → `docs/plans/<id>/intent.md` | Human approves intent → `phase <id> Spec` + `mandate <id> --doc docs/plans/<id>/intent.md` |
+| `feature` · `Spec` | Invoke [spec-readiness](../spec-readiness/SKILL.md) → [readiness-eval](../readiness-eval/SKILL.md) (clean context) → `docs/plans/<id>/spec.md` | Human approves spec → `phase <id> Plan` + `mandate <id> --doc ...intent.md --doc ...spec.md` |
+| `feature` · `Plan` | Invoke [plan-readiness](../plan-readiness/SKILL.md) → [readiness-eval](../readiness-eval/SKILL.md) (clean context) → `docs/plans/<id>/plan.md` | Human approves plan → `phase <id> Executing` + `mandate <id> --doc ...intent.md --doc ...spec.md --doc ...plan.md --task ...` |
+| `feature` · `Executing` | Open worktree/branch (`branch`), execute authorized TASKs + inner-loop tests within Mandate (optional single-TASK `implementation-check --task`) | Commit `task` events with code → `phase <id> Verifying` |
+| `feature` · `Verifying` | Run [independent-test](../independent-test/SKILL.md) (test-only write boundary, outer-loop black-box/integration/smoke/E2E tests) → run pure read-only [implementation-check](../implementation-check/SKILL.md) → record `verify` | Fresh passing `verify` (`pass` / `pass-with-followups`) + human acceptance → `integrate` → `phase <id> Done` |
+| `fix` (starts `Executing`) or open `followup` | Skip readiness skills; implement with regression test; optionally run lightweight `implementation-check` & `verify` | Close `followup` or `integrate` + `phase <id> Done` (warns if unverified, does not block) |
 
-**Phase gate rule.** For a `feature` Ticket still in `Intent`, `Spec`, or `Plan`, **do not create implementation branches/worktrees or edit production code**. Immediately enter the phase's readiness skill and stop at its human approval gate. Only skip a readiness stage when the user explicitly waives it — record the waiver with `decision` (or create the Ticket as `--kind fix`) before advancing to `Executing`.
+**Phase gate rules.**
+- For a `feature` Ticket still in `Intent`, `Spec`, or `Plan`, **do not create implementation branches/worktrees or edit production code**. Enter the phase's readiness skill, run independent `readiness-eval` before the human gate, and stop for explicit approval. Only skip a readiness stage when the user explicitly waives it — record the waiver with `decision` (or create the Ticket as `--kind fix`) before advancing to `Executing`.
+- For a `feature` Ticket moving to `Done`, `phase <id> Done` **requires a fresh passing ticket-wide `verification` event** recorded by `implementation-check` (not stale from subsequent code/task/mandate edits) unless the user explicitly waives it with `--force`. Detailed eval/test/audit reports live locally in `.codex/tickets/reviews/` and are never committed.
 
 ## 3. Record milestones as events (committed with the work)
 
@@ -69,8 +72,9 @@ Before changing code or docs:
 | TASK finished / blocked | `task <id> TASK-00N --status Done\|Blocked\|InProgress\|Dropped [--commit sha] [--note ...]` |
 | follow-up opened / closed | `followup <id> --open "..."` / `followup <id> --close FU-00N [--note ...]` |
 | durable decision | `decision <id> "..."` |
+| implementation verified | `verify <id> --verdict pass\|pass-with-followups\|fail-rework\|fail-drift [--scope full\|task\|fix] [--evaluator-mode isolated-subagent\|standalone-session\|self-check-fallback] [--commit sha] [--report .codex/tickets/reviews/...] [--note "..."]` |
 | branch merged | `integrate <id> --branch feat/x [--into main]` on the target branch (`--force` after squash merges) |
-| acceptance / release | `phase <id> Verifying`, then `phase <id> Done` (rejects open tasks/follow-ups unless `--force`) |
+| acceptance / release | `phase <id> Verifying`, then `phase <id> Done` (rejects open tasks/follow-ups and unverified/stale `feature` tickets unless `--force`; warns on unverified `fix` tickets) |
 
 Event files are new files under `docs/plans/<id>/ticket-events/`; **commit them in the same commit as the code or docs they describe** (see `commit-code-changes`). Don't batch them into unrelated commits.
 

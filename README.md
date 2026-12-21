@@ -22,8 +22,10 @@
               │           Spec   ──▶ spec-readiness   ──▶ [readiness-eval 独立评审] ──(人工批准)──▶ Plan
               │           Plan   ──▶ plan-readiness（含 6 层测试边界）──▶ [readiness-eval 独立评审] ──(人工批准)──▶ Executing
               │           Executing ──▶ 开 worktree/分支 ──▶ 编码 + 内环单测 + TASK 随代码提交 ──▶ Verifying
-              │           Verifying ──▶ [independent-test 外环独立黑盒测试] ──▶ [implementation-check 只读偏离审计 + verify]
-              │                     ──(人工验收)──▶ integrate ──▶ Done
+              │           Verifying ──▶ [independent-test 外环独立黑盒测试] ──(verify --stage test)──▶ [implementation-check 只读偏离审计 + verify --stage check]
+              │                     ├── fail-rework（≤2 轮）──▶ 结构化 blocker 回流 Executing 自动修复 ──▶ 新上下文复审（超 2 轮熔断 Blocked 交人工）
+              │                     ├── fail-drift ──▶ 停机 Blocked 呈报人工裁决（A: 回 Executing 改代码回正 / B: 回 Spec/Plan 修订重批 Mandate）
+              │                     └── pass / pass-with-followups ──(人工验收)──▶ integrate ──▶ Done
               └─ fix：    Executing ──▶ 跳过 readiness，直接修复与回归测试（可选轻量 implementation-check）──▶ Done
 ```
 
@@ -44,7 +46,7 @@
 | `skills/plan-readiness/` | 依赖拆解、并行 lane 与 6 层测试边界规划、独立冷上下文评测与人工批准门禁（产出 `plan.md` 与 `plans/tasks/*.md`）。 |
 | `skills/readiness-eval/` | 独立冷上下文阶段评审 skill（支持 `context: fork` 与只读子 Agent）：禁止作者自评，绑定文档 SHA-256，5-Nit 上限，显式声明未检查项，本地落盘报告。 |
 | `skills/independent-test/` | 外环独立黑盒测试 skill（干净上下文、仅允许写测试目录、严禁改生产代码）：审计 Builder 单测并独立编写/执行 Functional / Integration / Smoke / E2E / Regression 测试。 |
-| `skills/implementation-check/` | 纯只读实现与设计偏离审计 skill（含确定性前置脚本 `scripts/check_implementation.py`）：校验 Mandate SHA-256、write-set/受保护面、防删弱测试、全量 Spec/Plan ID 与 `DEC-*` 设计思路一致性，记录 `tickets.py verify`。 |
+| `skills/implementation-check/` | 纯只读实现与设计偏离审计 skill（含确定性前置/边界校验脚本 `scripts/check_implementation.py` 与可选 `PreToolUse` 写边界拦截脚本 `scripts/pretool_guard.py`）：校验 Mandate SHA-256、write-set/受保护面、防删弱测试、只读工作树指纹、全量 Spec/Plan ID 与 `DEC-*` 设计思路一致性，记录结构化 `tickets.py verify`（支持自动返工闭环、2 轮熔断与偏离升级）。 |
 | `skills/commit-code-changes/` | 原子化本地 Git 提交，将新产生的 Ticket 事件文件与对应代码/文档放在同一个 commit。 |
 | `skills/board/` | 看板入口 skill：`/sdlc-tickets:board` 一条命令生成并打开看板，也说明实时 `serve` 与发布方式。 |
 | `codex/hooks.json.template` | Codex `SessionStart`（`startup\|resume\|compact`）与 `PreCompact` Hook 模板。 |
@@ -185,13 +187,18 @@ $TICKETS phase <id> Spec|Plan|Executing|Verifying|Done
 $TICKETS mandate <id> --doc docs/plans/<id>/intent.md --doc docs/plans/<id>/spec.md --doc docs/plans/<id>/plan.md --task TASK-001 --task TASK-002
 $TICKETS branch <id> --task TASK-001 --purpose "..."
 $TICKETS task <id> TASK-001 --status Done --commit <sha>
-$TICKETS verify <id> --verdict pass|pass-with-followups|fail-rework|fail-drift --scope full --evaluator-mode isolated-subagent --report .codex/tickets/reviews/<id>-check-<sha8>.md --note "..."
+$TICKETS verify <id> --stage check --verdict pass|pass-with-followups|fail-rework|fail-drift --scope full --evaluator-mode isolated-subagent --report .codex/tickets/reviews/<id>-check-<sha8>.md [--blocker "..."] [--drift-item "..."] [--affected-task TASK-001] [--sync-phase] --note "..."
 $TICKETS followup <id> --open "修复边界问题"
 $TICKETS integrate <id> --branch <feat-branch>
 $TICKETS doctor --before-cleanup /path/to/worktree
 
-# 确定性实现前检脚本（由 implementation-check / independent-test 调用）
+# 确定性实现前检与角色写边界校验（由 implementation-check / independent-test 调用）
 python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/check_implementation.py <id>
+python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/check_implementation.py <id> --enforce-role independent-tester --since <pre-test-sha>
+python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/check_implementation.py <id> --enforce-role implementation-checker --expect-fingerprint <fp>
+
+# 可选 PreToolUse 实时写边界护栏（可在项目 .claude/settings.json / .codex/hooks.json 中按需挂载）
+python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/pretool_guard.py --role builder|independent-tester|implementation-checker|readiness-evaluator
 
 # 研发看板
 $TICKETS board                    # 生成自包含静态 HTML（默认 .codex/tickets/board/index.html）

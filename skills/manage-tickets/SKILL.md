@@ -56,7 +56,7 @@ Before changing code or docs:
 | `feature` · `Spec` | Invoke [spec-readiness](../spec-readiness/SKILL.md) → [readiness-eval](../readiness-eval/SKILL.md) (clean context) → `docs/plans/<id>/spec.md` | Human approves spec → `phase <id> Plan` + `mandate <id> --doc ...intent.md --doc ...spec.md` |
 | `feature` · `Plan` | Invoke [plan-readiness](../plan-readiness/SKILL.md) → [readiness-eval](../readiness-eval/SKILL.md) (clean context) → `docs/plans/<id>/plan.md` | Human approves plan → `phase <id> Executing` + `mandate <id> --doc ...intent.md --doc ...spec.md --doc ...plan.md --task ...` |
 | `feature` · `Executing` | Open worktree/branch (`branch`), execute authorized TASKs + inner-loop tests within Mandate (optional single-TASK `implementation-check --task`) | Commit `task` events with code → `phase <id> Verifying` |
-| `feature` · `Verifying` | Run [independent-test](../independent-test/SKILL.md) (test-only write boundary, outer-loop black-box/integration/smoke/E2E tests) → run pure read-only [implementation-check](../implementation-check/SKILL.md) → record `verify` | Fresh passing `verify` (`pass` / `pass-with-followups`) + human acceptance → `integrate` → `phase <id> Done` |
+| `feature` · `Verifying` | Run [independent-test](../independent-test/SKILL.md) (test-only write boundary, records `verify --stage test`) → run pure read-only [implementation-check](../implementation-check/SKILL.md) (proves zero mutation via `--expect-fingerprint`, records `verify --stage check --blocker ... --drift-item ... --sync-phase`) | Fresh passing `verify --stage check` (`pass` / `pass-with-followups`) + human acceptance → `integrate` → `phase <id> Done` (`fail-rework` auto-loops back to `Executing` max 2 rounds; `fail-drift` / fuse escalates to human in `Blocked`) |
 | `fix` (starts `Executing`) or open `followup` | Skip readiness skills; implement with regression test; optionally run lightweight `implementation-check` & `verify` | Close `followup` or `integrate` + `phase <id> Done` (warns if unverified, does not block) |
 
 **Phase gate rules.**
@@ -72,7 +72,7 @@ Before changing code or docs:
 | TASK finished / blocked | `task <id> TASK-00N --status Done\|Blocked\|InProgress\|Dropped [--commit sha] [--note ...]` |
 | follow-up opened / closed | `followup <id> --open "..."` / `followup <id> --close FU-00N [--note ...]` |
 | durable decision | `decision <id> "..."` |
-| implementation verified | `verify <id> --verdict pass\|pass-with-followups\|fail-rework\|fail-drift [--scope full\|task\|fix] [--evaluator-mode isolated-subagent\|standalone-session\|self-check-fallback] [--commit sha] [--report .codex/tickets/reviews/...] [--note "..."]` |
+| implementation verified | `verify <id> --verdict pass\|pass-with-followups\|fail-rework\|fail-drift [--stage check\|test] [--scope full\|task\|fix] [--task TASK-NNN] [--evaluator-mode isolated-subagent\|standalone-session\|self-check-fallback] [--commit sha] [--report .codex/tickets/reviews/...] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-NNN] [--sync-phase] [--session <sid>] [--note "..."]` |
 | branch merged | `integrate <id> --branch feat/x [--into main]` on the target branch (`--force` after squash merges) |
 | acceptance / release | `phase <id> Verifying`, then `phase <id> Done` (rejects open tasks/follow-ups and unverified/stale `feature` tickets unless `--force`; warns on unverified `fix` tickets) |
 

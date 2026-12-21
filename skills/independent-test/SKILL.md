@@ -46,13 +46,37 @@ Verify the implementation from a **clean, independent context** separate from th
 4. **Execute the complete layered verification suite.**
    - Run build, lint/typecheck (if configured), unit, functional, integration, smoke, E2E, and regression commands yourself.
    - Record exact commands, exit codes, and concise observed outputs. Never extrapolate results from unexecuted suites.
-5. **Write the local test report (never commit to Git).**
+5. **Verify test-only write boundary deterministically.**
+   - Before writing the verdict, run:
+     ```bash
+     python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.py <ticket-id> \
+       --enforce-role independent-tester --since <pre-test-head-sha>
+     ```
+   - It must exit `0`, proving that zero production/config/Mandate files were touched and zero existing tests were deleted or suffered net line loss.
+6. **Write the local test report and record structured ledger feedback.**
    - Resolve `<state-dir>` via `tickets.py path` (default `<main-worktree>/.codex/tickets`) and save the report using [references/test-report-template.md](references/test-report-template.md) to:
      `<state-dir>/reviews/<ticket-id>-test-<head-sha8>.md`
    - Explicitly document **`What Was NOT Tested`** (missing credentials, external sandbox unavailable, manual-only visual checks, etc.).
-6. **Commit valid new tests (when green) and emit verdict.**
+   - Record the structured test-stage verdict in the Ticket ledger (so the main flow, `SessionStart` Hook, and board see failures even across compaction or session restarts):
+     ```bash
+     python3 <plugin-root>/skills/manage-tickets/scripts/tickets.py verify <ticket-id> \
+       --stage test \
+       --verdict pass|fail-rework \
+       [--blocker "<test name / file:line — exact defect>"] \
+       [--affected-task TASK-NNN] \
+       --evaluator-mode isolated-subagent|standalone-session|self-check-fallback \
+       --report <local-report-path> \
+       --note "<one-line summary>" \
+       --sync-phase
+     ```
+7. **Commit valid new tests (when green) and emit verdict.**
    - If you added/updated test files and the suite passes, keep them clean for atomic commit via `commit-code-changes` (do not commit `.codex/tickets/reviews/`).
    - Emit one of three verdicts:
-     - `TESTS READY — HAND OFF TO IMPLEMENTATION-CHECK`: all applicable test layers implemented and passing; proceed directly to pure read-only [implementation-check](../implementation-check/SKILL.md).
-     - `TESTS FAILED — RETURN TO BUILDER`: failing tests expose real implementation defects or regressions; return to `Executing` for Builder to fix production code (without weakening the failing tests), then re-run.
+     - `TESTS READY — HAND OFF TO IMPLEMENTATION-CHECK` (`verify --stage test --verdict pass`): all applicable test layers implemented and passing; proceed directly to pure read-only [implementation-check](../implementation-check/SKILL.md).
+     - `TESTS FAILED — RETURN TO BUILDER` (`verify --stage test --verdict fail-rework --blocker ... --sync-phase`): failing tests expose real implementation defects or regressions; return control to the main flow with structured blockers.
      - `BLOCKED — ENVIRONMENT OR SPEC GAP`: required test environment/credentials are unavailable or `spec.md` behavior is ambiguous/contradictory; escalate to the human.
+
+## Calling Orchestrator / Main-Flow Feedback Contract
+
+- When `independent-test` returns `TESTS FAILED` (`next_action: auto-rework`, `rework_round <= 2`), the calling main session automatically enters `Executing`, reads the local report and structured `--blocker` items, fixes production code (never weakening the failing tests), commits atomically, returns to `Verifying`, and launches a **brand-new isolated context** to re-run `independent-test` → `implementation-check`.
+- Outer-loop `independent-test` failures share the Ticket's **2-round automatic rework fuse** with `implementation-check`. If `rework_fuse_tripped` is true (`round > 2`, `next_action: escalate-fuse`), **stop automatic rework immediately** (`Blocked`) and present all prior reports verbatim to the human.

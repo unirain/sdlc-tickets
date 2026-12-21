@@ -38,6 +38,8 @@ python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.p
 ```
 
 Inspect every deterministic flag in the JSON output:
+- `git.worktree_fingerprint`: **record this SHA-256 baseline immediately**; in Step 4 you will re-run `check_implementation.py --enforce-role implementation-checker --expect-fingerprint <fp>` to deterministically prove zero codebase mutations even with `Bash` available.
+- `rework_context`: check `previous_rework_round`, `max_rework_rounds` (2), and `latest_verification` so you know whether this is a rework re-check and which prior blockers were supposed to be resolved.
 - `mandate_doc_drift`: **any modified or missing Mandate doc is an immediate `FAIL — DESIGN/SPEC DRIFT` signal** unless human re-approval was formally recorded.
 - `protected_surface_hits`: any touch on `Protected files/surfaces` must be strictly authorized or treated as a `[BLOCKER]`.
 - `unplanned_files`: files changed outside `Expected write set` must be explicitly audited as minor tactical adaptations vs. unplanned drift.
@@ -87,18 +89,53 @@ Inspect the full `git diff` and modified files for:
    - `FAIL — REWORK REQUIRED` (`verify --verdict fail-rework` — return to `Executing`; Builder fixes defects/tests, then re-run in a **new** clean context)
    - `FAIL — DESIGN/SPEC DRIFT (ESCALATE TO HUMAN)` (`verify --verdict fail-drift` — **stop**; never let the Builder silently reconcile material drift. Present the human two explicit choices: rework to match approved design, OR formally revise `spec.md`/`plan.md`, re-approve, and refresh `mandate`)
 4. Save the full report locally using [references/check-report-template.md](references/check-report-template.md) to `<state-dir>/reviews/<ticket-id>-check-<head-sha8>.md` (never commit to Git).
-5. Record the structured verification event in the Ticket ledger:
+5. **Deterministically prove pure read-only execution** before recording the verdict:
+
+```bash
+python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.py <ticket-id> \
+  --enforce-role implementation-checker --expect-fingerprint <step0-worktree-fingerprint>
+```
+
+   If it exits non-zero, a codebase file was modified during the audit — do not certify the check; report the boundary violation immediately.
+6. Record the structured verification event in the Ticket ledger (always include concrete `--blocker` / `--drift-item` / `--affected-task` flags on failure and pass `--sync-phase` so the Ticket phase and `SessionStart` Hook automatically reflect the feedback loop):
 
 ```bash
 python3 <plugin-root>/skills/manage-tickets/scripts/tickets.py verify <ticket-id> \
+  --stage check \
   --verdict pass|pass-with-followups|fail-rework|fail-drift \
   --scope full|task|fix [--task TASK-NNN] \
   --evaluator-mode isolated-subagent|standalone-session|self-check-fallback \
   --commit <head-sha> \
   --report <local-report-path> \
-  --note "<one-line summary>"
+  [--blocker "<file:line or ID — concrete fix required>"] \
+  [--drift-item "<DEC-NNN / FR-NNN / Mandate — material drift>"] \
+  [--affected-task TASK-NNN] \
+  --note "<one-line summary>" \
+  --sync-phase
 ```
 
-6. Present the report **verbatim** and frame the final human gate around two crisp questions:
+7. Present the report **verbatim** and frame the final human gate around two crisp questions:
    1. *Is this implementation faithful to the approved Intent, Spec, Plan, and design intent?*
    2. *Are the remaining risks and `What Was NOT Checked` boundaries acceptable?*
+
+## Calling Orchestrator / Main-Flow Feedback & Rework Loop Contract
+
+Read the structured JSON output returned by `tickets.py verify` (or `tickets.py show` / `SessionStart` Hook after compaction/restart):
+
+- **`next_action: "auto-rework"` (`fail-rework`, `rework_round <= 2`)**:
+  1. The Ticket transitions back to `Executing` (`--sync-phase`).
+  2. The main flow (Builder) automatically reads `<local-report-path>` and every structured `--blocker` / `--affected-task` item.
+  3. Fix production code and/or missing tests (never weaken or delete failing assertions), commit atomically via `commit-code-changes`, transition back to `Verifying`, and launch a **brand-new isolated context** (`independent-test` → `implementation-check`).
+- **`next_action: "escalate-fuse"` (`fail-rework`, `rework_round > 2`)**:
+  - The automatic rework fuse has tripped (`Blocked`). **STOP automatic rework immediately** and present all prior review reports and unresolved blockers verbatim to the human.
+- **`next_action: "escalate-drift"` (`fail-drift`)**:
+  - **STOP automatic rework immediately** (`Blocked`). Never let the Builder silently reconcile material design/spec drift. Present the verbatim report and structured `--drift-item` list to the human with two explicit choices:
+    - **Choice A (Rework code to match approved design):** once the human approves A, return to `Executing`, rework code to restore alignment, commit, and re-run `Verifying` in a fresh context.
+    - **Choice B (Revise Spec/Plan):** once the human approves B, return to `Spec` or `Plan`, revise docs, run `readiness-eval`, obtain human re-approval, refresh `mandate` (which resets the rework counter), then re-verify.
+
+## Optional PreToolUse Write-Boundary Guardrail
+
+To upgrade write boundaries from post-check to real-time tool blocking in Claude Code / Codex, wire the bundled zero-dependency script `scripts/pretool_guard.py` into project `PreToolUse` hooks (setting `SDLC_AGENT_ROLE=implementation-checker|independent-tester|readiness-evaluator|builder`):
+- Blocks `Edit`/`Write` and mutating `Bash` for read-only roles (`implementation-checker`, `readiness-evaluator`).
+- Blocks non-test file edits for `independent-tester`.
+- Blocks edits to approved `Mandate` docs and `Protected files/surfaces` for `builder` during `Executing` / `Verifying`.

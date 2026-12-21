@@ -68,6 +68,8 @@ EVENT_TYPES = (
 VERIFY_VERDICTS = ("pass", "pass-with-followups", "fail-rework", "fail-drift")
 PASSING_VERDICTS = ("pass", "pass-with-followups")
 VERIFY_SCOPES = ("full", "task", "fix")
+VERIFY_STAGES = ("check", "test")
+MAX_AUTO_REWORK_ROUNDS = 2
 EVALUATOR_MODES = ("isolated-subagent", "standalone-session", "self-check-fallback")
 TICKET_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{1,79}")
 EVENT_FILE_PATTERN = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{6,12}\.json")
@@ -499,6 +501,10 @@ def empty_ticket(ticket_id: str) -> dict[str, Any]:
         "latest_verification": None,
         "verification_status": "unverified",
         "verification_stale_reason": "",
+        "rework_round": 0,
+        "max_rework_rounds": MAX_AUTO_REWORK_ROUNDS,
+        "rework_fuse_tripped": False,
+        "verification_feedback": None,
         "summary": "",
         "next_steps": [],
         "blockers": [],
@@ -543,12 +549,17 @@ def describe_event(event: dict[str, Any]) -> str:
     if kind == "decision":
         return f"Decision: {data.get('text', '')}"
     if kind == "verification":
+        stage = data.get("stage") or "check"
         scope = data.get("scope") or "full"
         task = f" {data['task']}" if data.get("task") else ""
         commit = (data.get("commit") or "")[:8]
         mode = data.get("evaluator_mode") or ""
+        round_num = data.get("round")
         note = f" — {data['note']}" if data.get("note") else ""
-        parts = [f"Verification ({scope}{task}) → {data.get('verdict')}"]
+        stage_tag = f" [{stage}]" if stage != "check" else ""
+        parts = [f"Verification{stage_tag} ({scope}{task}) → {data.get('verdict')}"]
+        if isinstance(round_num, int) and round_num > 0:
+            parts.append(f"round {round_num}/{MAX_AUTO_REWORK_ROUNDS}")
         if mode:
             parts.append(f"[{mode}]")
         if commit:
@@ -606,6 +617,7 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
         elif kind == "mandate":
             ticket["mandate"] = {**data, "at": event["at"]}
             ticket["_last_work_change"] = (order_key, "mandate")
+            ticket.setdefault("_mandate_orders", []).append(order_key)
             for task in data.get("tasks") or []:
                 ticket["tasks"].setdefault(task, {"status": "Todo", "at": event["at"], "note": ""})
         elif kind == "branch":
@@ -656,6 +668,7 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
                 {
                     "id": event["id"],
                     "at": event["at"],
+                    "stage": data.get("stage") or "check",
                     "verdict": data.get("verdict"),
                     "scope": data.get("scope") or "full",
                     "task": data.get("task") or "",
@@ -663,6 +676,10 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
                     "commit": data.get("commit") or "",
                     "report": data.get("report") or "",
                     "note": data.get("note") or "",
+                    "round": data.get("round"),
+                    "blockers": list(data.get("blockers") or []),
+                    "drift_items": list(data.get("drift_items") or []),
+                    "affected_tasks": list(data.get("affected_tasks") or []),
                     "branch": event.get("branch"),
                     "_order": order_key,
                 }
@@ -694,7 +711,7 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
 
 
 def is_ledger_event_path(relative: str) -> bool:
-    norm = relative.lstrip("./")
+    norm = re.sub(r"^(?:\./)+", "", relative.replace("\\", "/")).lstrip("/")
     if norm.startswith(".codex/"):
         return True
     return event_file_key(norm) is not None
@@ -716,37 +733,15 @@ def git_non_event_change_after(ctx: Context, verified_commit: str, target_ref: s
     return None
 
 
-def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
-    verifications = ticket["verifications"]
-    last_work_change = ticket.pop("_last_work_change", None)
-    if not verifications:
-        ticket["latest_verification"] = None
-        ticket["verification_status"] = "unverified"
-        ticket["verification_stale_reason"] = ""
-        return
-
-    ticket_wide = [item for item in verifications if item.get("scope") != "task"]
-    chosen = ticket_wide[-1] if ticket_wide else verifications[-1]
-    chosen_order = chosen.get("_order")
-    for item in verifications:
-        item.pop("_order", None)
-    ticket["latest_verification"] = chosen
-
-    if not ticket_wide:
-        ticket["verification_status"] = "task-only"
-        ticket["verification_stale_reason"] = "only task-scoped verification recorded"
-        return
-
-    verdict = chosen.get("verdict")
-    if verdict not in PASSING_VERDICTS:
-        ticket["verification_status"] = "failed"
-        ticket["verification_stale_reason"] = f"latest verification verdict is {verdict}"
-        return
-
-    stale_reason = ""
+def changes_after_verification(
+    ctx: Context,
+    chosen: dict[str, Any],
+    chosen_order: Any,
+    last_work_change: tuple[Any, str] | None,
+) -> str:
     if last_work_change and chosen_order and last_work_change[0] > chosen_order:
-        stale_reason = f"{last_work_change[1]} event recorded after verification"
-    elif ctx.is_git and chosen.get("commit"):
+        return f"{last_work_change[1]} event recorded after verification"
+    if ctx.is_git and chosen.get("commit"):
         commit = chosen["commit"]
         verified_full = git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}")
         if verified_full:
@@ -762,25 +757,278 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
                 ):
                     target_ref = v_branch
             if target_ref:
-                stale_reason = git_non_event_change_after(ctx, verified_full, target_ref) or ""
-            if not stale_reason and target_ref == "HEAD":
+                reason = git_non_event_change_after(ctx, verified_full, target_ref)
+                if reason:
+                    return reason
+            if target_ref == "HEAD":
                 dirty_tracked = (
                     (git_out(ctx.root, "diff", "--name-only", "HEAD") or "").splitlines()
                     + (git_out(ctx.root, "diff", "--cached", "--name-only") or "").splitlines()
                 )
-                dirty_code = [path.strip() for path in dirty_tracked if path.strip() and not is_ledger_event_path(path.strip())]
+                dirty_code = [
+                    path.strip()
+                    for path in dirty_tracked
+                    if path.strip() and not is_ledger_event_path(path.strip())
+                ]
                 if dirty_code:
-                    stale_reason = "uncommitted code changes in working tree after verification"
+                    return "uncommitted code changes in working tree after verification"
+    return ""
 
-    if stale_reason:
+
+def compute_rework_round(
+    ticket_wide: list[dict[str, Any]], mandate_orders: list[Any]
+) -> int:
+    consecutive = 0
+    prev_order: Any = None
+    for item in ticket_wide:
+        order = item.get("_order")
+        if prev_order is not None and order is not None:
+            if any(prev_order < m_ord < order for m_ord in mandate_orders):
+                consecutive = 0
+        stage = item.get("stage") or "check"
+        verdict = item.get("verdict")
+        if stage == "check" and verdict in PASSING_VERDICTS:
+            consecutive = 0
+        elif verdict == "fail-rework":
+            consecutive += 1
+            explicit_round = item.get("round")
+            if isinstance(explicit_round, int) and explicit_round > consecutive:
+                consecutive = explicit_round
+        prev_order = order
+    if prev_order is not None and any(m_ord > prev_order for m_ord in mandate_orders):
+        consecutive = 0
+    return consecutive
+
+
+def build_verification_feedback(
+    chosen: dict[str, Any],
+    *,
+    action: str,
+    recommended_phase: str,
+    auto_rework_allowed: bool,
+    rework_round: int,
+    fuse_tripped: bool,
+    rework_changes_detected: bool,
+    summary: str,
+) -> dict[str, Any]:
+    return {
+        "action": action,
+        "recommended_phase": recommended_phase,
+        "auto_rework_allowed": auto_rework_allowed,
+        "stage": chosen.get("stage") or "check",
+        "verdict": chosen.get("verdict") or "",
+        "scope": chosen.get("scope") or "full",
+        "task": chosen.get("task") or "",
+        "rework_round": rework_round,
+        "max_rework_rounds": MAX_AUTO_REWORK_ROUNDS,
+        "fuse_tripped": fuse_tripped,
+        "rework_changes_detected": rework_changes_detected,
+        "blockers": list(chosen.get("blockers") or []),
+        "drift_items": list(chosen.get("drift_items") or []),
+        "affected_tasks": list(chosen.get("affected_tasks") or []),
+        "report": chosen.get("report") or "",
+        "note": chosen.get("note") or "",
+        "summary": summary,
+    }
+
+
+def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
+    verifications = ticket["verifications"]
+    last_work_change = ticket.pop("_last_work_change", None)
+    mandate_orders = ticket.pop("_mandate_orders", [])
+    if not verifications:
+        ticket["latest_verification"] = None
+        ticket["verification_status"] = "unverified"
+        ticket["verification_stale_reason"] = ""
+        ticket["rework_round"] = 0
+        ticket["max_rework_rounds"] = MAX_AUTO_REWORK_ROUNDS
+        ticket["rework_fuse_tripped"] = False
+        ticket["verification_feedback"] = None
+        return
+
+    ticket_wide = [item for item in verifications if item.get("scope") != "task"]
+    rework_round = compute_rework_round(ticket_wide, mandate_orders)
+    fuse_tripped = rework_round > MAX_AUTO_REWORK_ROUNDS
+    ticket["rework_round"] = rework_round
+    ticket["max_rework_rounds"] = MAX_AUTO_REWORK_ROUNDS
+    ticket["rework_fuse_tripped"] = fuse_tripped
+
+    chosen = ticket_wide[-1] if ticket_wide else verifications[-1]
+    chosen_order = chosen.get("_order")
+    for item in verifications:
+        item.pop("_order", None)
+    ticket["latest_verification"] = chosen
+
+    stage = chosen.get("stage") or "check"
+    verdict = chosen.get("verdict")
+    report = chosen.get("report") or ""
+    report_hint = f" Read `{report}`." if report else ""
+
+    if not ticket_wide:
+        ticket["verification_status"] = "task-only"
+        ticket["verification_stale_reason"] = "only task-scoped verification recorded"
+        if verdict == "fail-drift":
+            ticket["verification_feedback"] = build_verification_feedback(
+                chosen,
+                action="escalate-drift",
+                recommended_phase="Blocked",
+                auto_rework_allowed=False,
+                rework_round=0,
+                fuse_tripped=False,
+                rework_changes_detected=bool(changes_after_verification(ctx, chosen, chosen_order, last_work_change)),
+                summary=f"Task {chosen.get('task') or ''} check reported design/spec drift — stop and escalate to human.{report_hint}",
+            )
+        elif verdict == "fail-rework":
+            ticket["verification_feedback"] = build_verification_feedback(
+                chosen,
+                action="auto-rework",
+                recommended_phase="Executing",
+                auto_rework_allowed=True,
+                rework_round=1,
+                fuse_tripped=False,
+                rework_changes_detected=bool(changes_after_verification(ctx, chosen, chosen_order, last_work_change)),
+                summary=f"Task {chosen.get('task') or ''} check failed — fix blockers in Executing without weakening tests, then re-verify.{report_hint}",
+            )
+        else:
+            ticket["verification_feedback"] = None
+        return
+
+    change_reason = changes_after_verification(ctx, chosen, chosen_order, last_work_change)
+
+    if verdict not in PASSING_VERDICTS:
+        ticket["verification_status"] = "failed"
+        if verdict == "fail-drift":
+            ticket["verification_stale_reason"] = f"design/spec drift detected ({stage}): escalate to human"
+            ticket["verification_feedback"] = build_verification_feedback(
+                chosen,
+                action="escalate-drift",
+                recommended_phase="Blocked",
+                auto_rework_allowed=False,
+                rework_round=rework_round,
+                fuse_tripped=False,
+                rework_changes_detected=bool(change_reason),
+                summary=(
+                    f"Design/spec drift detected ({stage}) — STOP automatic rework and escalate verbatim to human "
+                    f"(Choice A: rework code in Executing to match approved design; Choice B: revise Spec/Plan, "
+                    f"re-run readiness-eval, re-approve and refresh mandate).{report_hint}"
+                ),
+            )
+            return
+        if fuse_tripped:
+            ticket["verification_stale_reason"] = (
+                f"rework fuse tripped (round {rework_round} exceeds max {MAX_AUTO_REWORK_ROUNDS})"
+            )
+            ticket["verification_feedback"] = build_verification_feedback(
+                chosen,
+                action="escalate-fuse",
+                recommended_phase="Blocked",
+                auto_rework_allowed=False,
+                rework_round=rework_round,
+                fuse_tripped=True,
+                rework_changes_detected=bool(change_reason),
+                summary=(
+                    f"Automatic rework fuse tripped (round {rework_round} > max {MAX_AUTO_REWORK_ROUNDS}) — "
+                    f"STOP automatic fixes and escalate verbatim to human with prior review reports.{report_hint}"
+                ),
+            )
+            return
+        stage_label = "independent-test" if stage == "test" else "implementation-check"
+        ticket["verification_stale_reason"] = (
+            f"{stage_label} failed (rework round {rework_round}/{MAX_AUTO_REWORK_ROUNDS})"
+        )
+        if change_reason:
+            rework_summary = (
+                f"Rework changes detected after {stage_label} failure (round {rework_round}/{MAX_AUTO_REWORK_ROUNDS}) — "
+                f"commit fixes with tests, move to Verifying, and launch a brand-new isolated context to re-verify.{report_hint}"
+            )
+        else:
+            rework_summary = (
+                f"{stage_label} failed (auto-rework round {rework_round}/{MAX_AUTO_REWORK_ROUNDS}) — "
+                f"return to Executing, fix listed blockers without weakening assertions, commit, then re-enter "
+                f"Verifying in a brand-new isolated context.{report_hint}"
+            )
+        ticket["verification_feedback"] = build_verification_feedback(
+            chosen,
+            action="auto-rework",
+            recommended_phase="Executing",
+            auto_rework_allowed=True,
+            rework_round=rework_round,
+            fuse_tripped=False,
+            rework_changes_detected=bool(change_reason),
+            summary=rework_summary,
+        )
+        return
+
+    if stage == "test":
+        if change_reason:
+            ticket["verification_status"] = "stale"
+            ticket["verification_stale_reason"] = change_reason
+            ticket["verification_feedback"] = build_verification_feedback(
+                chosen,
+                action="reverify-stale",
+                recommended_phase="Verifying",
+                auto_rework_allowed=False,
+                rework_round=rework_round,
+                fuse_tripped=False,
+                rework_changes_detected=True,
+                summary=f"Outer-loop test pass is stale ({change_reason}) — re-run independent-test and implementation-check in a fresh context.",
+            )
+        else:
+            ticket["verification_status"] = "tests-passed"
+            ticket["verification_stale_reason"] = (
+                "outer-loop tests passed; pure read-only implementation-check still required"
+            )
+            ticket["verification_feedback"] = build_verification_feedback(
+                chosen,
+                action="proceed-to-check",
+                recommended_phase="Verifying",
+                auto_rework_allowed=False,
+                rework_round=rework_round,
+                fuse_tripped=False,
+                rework_changes_detected=False,
+                summary=f"Outer-loop tests passed — proceed directly to pure read-only implementation-check and record verify --stage check.{report_hint}",
+            )
+        return
+
+    if change_reason:
         ticket["verification_status"] = "stale"
-        ticket["verification_stale_reason"] = stale_reason
+        ticket["verification_stale_reason"] = change_reason
+        ticket["verification_feedback"] = build_verification_feedback(
+            chosen,
+            action="reverify-stale",
+            recommended_phase="Verifying",
+            auto_rework_allowed=False,
+            rework_round=rework_round,
+            fuse_tripped=False,
+            rework_changes_detected=True,
+            summary=f"Previous verification is stale ({change_reason}) — re-verify in a fresh isolated context before Done.",
+        )
     elif verdict == "pass-with-followups":
         ticket["verification_status"] = "verified-with-followups"
         ticket["verification_stale_reason"] = ""
+        ticket["verification_feedback"] = build_verification_feedback(
+            chosen,
+            action="ready-for-acceptance",
+            recommended_phase="Verifying",
+            auto_rework_allowed=False,
+            rework_round=0,
+            fuse_tripped=False,
+            rework_changes_detected=False,
+            summary=f"Verification passed with follow-ups — open follow-ups, present report verbatim for human acceptance, then integrate / Done.{report_hint}",
+        )
     else:
         ticket["verification_status"] = "verified"
         ticket["verification_stale_reason"] = ""
+        ticket["verification_feedback"] = build_verification_feedback(
+            chosen,
+            action="ready-for-acceptance",
+            recommended_phase="Verifying",
+            auto_rework_allowed=False,
+            rework_round=0,
+            fuse_tripped=False,
+            rework_changes_detected=False,
+            summary=f"Fresh verification passed — present report verbatim for human acceptance, then integrate / Done.{report_hint}",
+        )
 
 
 def load_tickets(ctx: Context, *, include_branches: bool = True) -> tuple[dict[str, dict[str, Any]], Ledger]:
@@ -912,15 +1160,33 @@ READINESS_BY_PHASE = {
 }
 
 
-def next_skill_for_phase(kind: str | None, phase: str | None) -> str | None:
+def next_skill_for_phase(
+    kind: str | None, phase: str | None, ticket: dict[str, Any] | None = None
+) -> str | None:
     if kind == "feature" and phase in READINESS_BY_PHASE:
         return READINESS_BY_PHASE[phase][0]
+    feedback = (ticket or {}).get("verification_feedback") if ticket else None
+    if feedback and phase in ("Executing", "Verifying", "Blocked"):
+        action = feedback.get("action")
+        if action in ("escalate-drift", "escalate-fuse"):
+            return None
+        if action == "auto-rework":
+            if phase == "Verifying" and feedback.get("rework_changes_detected"):
+                return "independent-test" if feedback.get("stage") == "test" else "implementation-check"
+            return "manage-tickets"
+        if action == "proceed-to-check" and phase == "Verifying":
+            return "implementation-check"
     if phase == "Verifying":
         return "implementation-check"
     return None
 
 
-def phase_guidance(ticket_id: str, kind: str | None, phase: str | None) -> str | None:
+def phase_guidance(
+    ticket_id: str,
+    kind: str | None,
+    phase: str | None,
+    ticket: dict[str, Any] | None = None,
+) -> str | None:
     if kind == "feature" and phase in READINESS_BY_PHASE:
         skill, doc = READINESS_BY_PHASE[phase]
         return (
@@ -928,6 +1194,57 @@ def phase_guidance(ticket_id: str, kind: str | None, phase: str | None) -> str |
             f"`docs/plans/{ticket_id}/{doc}`, evaluate independently via `readiness-eval`, "
             "and obtain human approval before coding."
         )
+    feedback = (ticket or {}).get("verification_feedback") if ticket else None
+    if feedback and phase in ("Executing", "Verifying", "Blocked"):
+        action = feedback.get("action")
+        report = feedback.get("report")
+        report_ref = f" Report: `{report}`." if report else ""
+        if action == "escalate-drift":
+            items = feedback.get("drift_items") or feedback.get("blockers") or []
+            detail = f" Drift items: {'; '.join(items[:4])}." if items else ""
+            return (
+                f"DRIFT ESCALATION ({ticket_id}): STOP automatic rework and ask the human to choose "
+                f"(A) rework code in `Executing` to match approved Intent/Spec/DEC-* or "
+                f"(B) revise Spec/Plan, re-run `readiness-eval`, re-approve and refresh `mandate`."
+                f"{detail}{report_ref}"
+            )
+        if action == "escalate-fuse":
+            items = feedback.get("blockers") or []
+            detail = f" Unresolved blockers: {'; '.join(items[:4])}." if items else ""
+            return (
+                f"REWORK FUSE TRIPPED ({ticket_id}, round {feedback.get('rework_round')}/{feedback.get('max_rework_rounds')}): "
+                f"STOP automatic rework and escalate verbatim to the human with all review reports.{detail}{report_ref}"
+            )
+        if action == "auto-rework":
+            items = feedback.get("blockers") or []
+            detail = f" Blockers: {'; '.join(items[:4])}." if items else ""
+            if feedback.get("rework_changes_detected"):
+                if phase == "Verifying":
+                    return (
+                        f"Rework verification ({ticket_id}, round {feedback.get('rework_round')}/{feedback.get('max_rework_rounds')}): "
+                        f"rework changes detected — run a brand-new isolated context for `independent-test` → `implementation-check` "
+                        f"and record `verify`.{report_ref}"
+                    )
+                return (
+                    f"Auto-rework in progress ({ticket_id}, round {feedback.get('rework_round')}/{feedback.get('max_rework_rounds')}): "
+                    f"rework edits detected — finish/commit fixes with tests, move to `Verifying`, and launch a brand-new "
+                    f"isolated context to re-verify.{detail}{report_ref}"
+                )
+            return (
+                f"AUTO-REWORK REQUIRED ({ticket_id}, round {feedback.get('rework_round')}/{feedback.get('max_rework_rounds')}, "
+                f"stage: {feedback.get('stage')}): return to `Executing`, fix listed blockers without weakening assertions, "
+                f"commit fixes, then re-enter `Verifying` in a brand-new isolated context.{detail}{report_ref}"
+            )
+        if action == "proceed-to-check" and phase == "Verifying":
+            return (
+                f"Outer-loop tests passed ({ticket_id}): proceed directly to pure read-only `implementation-check` "
+                f"and record `verify --stage check` before human acceptance.{report_ref}"
+            )
+        if action == "reverify-stale" and phase == "Verifying":
+            return (
+                f"Stale verification ({ticket_id}): {ticket.get('verification_stale_reason') if ticket else 'code changed'} — "
+                f"re-run `independent-test` (if needed) and pure read-only `implementation-check` in a fresh context before `Done`."
+            )
     if phase == "Verifying":
         if kind == "feature":
             return (
@@ -1023,11 +1340,14 @@ def cmd_phase(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         args.at,
     )
     result: dict[str, Any] = {"ticket": ticket["id"], "phase": args.phase, "file": event["_path"]}
-    guidance = phase_guidance(ticket["id"], ticket.get("kind"), args.phase)
-    next_skill = next_skill_for_phase(ticket.get("kind"), args.phase)
-    if guidance and next_skill:
-        result["next_skill"] = next_skill
+    updated_tickets, _ = load_tickets(ctx)
+    updated = updated_tickets.get(ticket["id"], ticket)
+    guidance = phase_guidance(ticket["id"], ticket.get("kind"), args.phase, updated)
+    next_skill = next_skill_for_phase(ticket.get("kind"), args.phase, updated)
+    if guidance:
         result["guidance"] = guidance
+    if next_skill:
+        result["next_skill"] = next_skill
     if warnings:
         result["warnings"] = warnings
     return result
@@ -1171,6 +1491,7 @@ def cmd_decision(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
 def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     tickets, _ = load_tickets(ctx)
     ticket = require_ticket(tickets, args.ticket_id)
+    stage = args.stage or "check"
     scope = args.scope
     if not scope:
         if args.task:
@@ -1186,7 +1507,17 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         {"path": doc.get("path", ""), "sha256": doc.get("sha256", "")}
         for doc in (ticket.get("mandate") or {}).get("docs", [])
     ]
+    blockers = clean_list(args.blocker, "blocker")
+    drift_items = clean_list(args.drift_item, "drift_item")
+    affected_tasks = clean_list(args.affected_task, "affected_task")
+    if args.round is not None and args.round < 1:
+        raise TicketError("--round must be a positive integer")
+    effective_round: int | None = args.round
+    if effective_round is None and args.verdict == "fail-rework" and scope != "task":
+        effective_round = int(ticket.get("rework_round") or 0) + 1
+
     data: dict[str, Any] = {
+        "stage": stage,
         "verdict": args.verdict,
         "scope": scope,
         "task": clean_text(args.task, "task"),
@@ -1196,19 +1527,120 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "note": clean_text(args.note, "note"),
         "mandate_docs": mandate_docs,
     }
+    if effective_round is not None:
+        data["round"] = effective_round
+    if blockers:
+        data["blockers"] = blockers
+    if drift_items:
+        data["drift_items"] = drift_items
+    if affected_tasks:
+        data["affected_tasks"] = affected_tasks
+
     event = write_event(ctx, ticket["id"], "verification", data, args.at)
+    updated_tickets, _ = load_tickets(ctx)
+    updated = updated_tickets[ticket["id"]]
+    feedback = updated.get("verification_feedback") or {}
+
+    phase_synced: str | None = None
+    phase_file: str | None = None
+    if args.sync_phase and feedback:
+        action = feedback.get("action")
+        target_phase: str | None = None
+        phase_reason = ""
+        if action == "auto-rework" and updated.get("phase") != "Executing":
+            target_phase = "Executing"
+            phase_reason = (
+                f"auto-rework round {feedback.get('rework_round')}/{MAX_AUTO_REWORK_ROUNDS} "
+                f"from {stage} verification"
+            )
+        elif action == "escalate-fuse" and updated.get("phase") != "Blocked":
+            target_phase = "Blocked"
+            phase_reason = (
+                f"rework fuse tripped (round {feedback.get('rework_round')}/{MAX_AUTO_REWORK_ROUNDS}) "
+                "— awaiting human decision"
+            )
+        elif action == "escalate-drift" and updated.get("phase") != "Blocked":
+            target_phase = "Blocked"
+            phase_reason = "design/spec drift detected — awaiting human decision"
+        if target_phase:
+            p_event = write_event(
+                ctx,
+                ticket["id"],
+                "phase",
+                {"phase": target_phase, "reason": phase_reason},
+                args.at,
+            )
+            phase_synced = target_phase
+            phase_file = p_event["_path"]
+            updated_tickets, _ = load_tickets(ctx)
+            updated = updated_tickets[ticket["id"]]
+            feedback = updated.get("verification_feedback") or {}
+
+    handoff_updated = False
+    if args.session:
+        key = session_key(ctx, args.session)
+        with locked(ctx.state_dir):
+            binding = load_binding(ctx, key)
+            if binding and binding.get("ticket") == ticket["id"]:
+                assignment = load_assignment(ctx, ticket["id"], binding.get("assignment", ""))
+                if assignment is not None:
+                    action = feedback.get("action")
+                    if action in ("auto-rework", "escalate-drift", "escalate-fuse"):
+                        new_blockers = list(blockers) + [f"[DRIFT] {item}" for item in drift_items]
+                        if not new_blockers and data["note"]:
+                            new_blockers = [data["note"]]
+                        assignment["blockers"] = new_blockers
+                        if feedback.get("summary"):
+                            assignment["next_steps"] = [feedback["summary"]]
+                    elif action in ("ready-for-acceptance", "proceed-to-check"):
+                        assignment["blockers"] = []
+                        if feedback.get("summary"):
+                            assignment["next_steps"] = [feedback["summary"]]
+                    assignment["updated_at"] = utc_now()
+                    atomic_write_json(
+                        assignment_dir(ctx, ticket["id"]) / f"{assignment['id']}.json",
+                        assignment,
+                    )
+                    handoff_updated = True
+
     warnings: list[str] = []
     if args.evaluator_mode == "self-check-fallback":
         warnings.append("Recorded verification using self-check-fallback (NOT independently verified)")
-    return {
+    if feedback.get("fuse_tripped"):
+        warnings.append(
+            f"Automatic rework fuse tripped (round {feedback.get('rework_round')} > max {MAX_AUTO_REWORK_ROUNDS}); escalate to human"
+        )
+    guidance = phase_guidance(ticket["id"], updated.get("kind"), updated.get("phase"), updated)
+    next_skill = next_skill_for_phase(updated.get("kind"), updated.get("phase"), updated)
+    result: dict[str, Any] = {
         "ticket": ticket["id"],
+        "stage": stage,
         "verdict": args.verdict,
         "scope": scope,
         "evaluator_mode": args.evaluator_mode,
         "commit": commit,
         "file": event["_path"],
+        "rework_round": updated.get("rework_round", 0),
+        "max_rework_rounds": MAX_AUTO_REWORK_ROUNDS,
+        "rework_fuse_tripped": updated.get("rework_fuse_tripped", False),
+        "next_action": feedback.get("action"),
+        "recommended_phase": feedback.get("recommended_phase"),
+        "auto_rework_allowed": bool(feedback.get("auto_rework_allowed")),
+        "blockers": blockers,
+        "drift_items": drift_items,
+        "affected_tasks": affected_tasks,
         "warnings": warnings,
     }
+    if guidance:
+        result["guidance"] = guidance
+    if next_skill:
+        result["next_skill"] = next_skill
+    if phase_synced:
+        result["phase_synced"] = phase_synced
+        result["phase_file"] = phase_file
+    if handoff_updated:
+        result["handoff_updated"] = True
+    return result
 
 
 def attach(
@@ -1254,11 +1686,12 @@ def cmd_attach(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "ticket": ticket_digest(ticket),
         "previous_assignment": previous[0] if previous else None,
     }
-    guidance = phase_guidance(ticket["id"], ticket.get("kind"), ticket.get("phase"))
-    next_skill = next_skill_for_phase(ticket.get("kind"), ticket.get("phase"))
-    if guidance and next_skill:
-        result["next_skill"] = next_skill
+    guidance = phase_guidance(ticket["id"], ticket.get("kind"), ticket.get("phase"), ticket)
+    next_skill = next_skill_for_phase(ticket.get("kind"), ticket.get("phase"), ticket)
+    if guidance:
         result["guidance"] = guidance
+    if next_skill:
+        result["next_skill"] = next_skill
     return result
 
 
@@ -1337,6 +1770,9 @@ def ticket_digest(ticket: dict[str, Any]) -> dict[str, Any]:
             "open_followups",
             "active_branches",
             "verification_status",
+            "rework_round",
+            "rework_fuse_tripped",
+            "verification_feedback",
             "summary",
             "next_steps",
             "blockers",
@@ -1459,13 +1895,29 @@ def markdown_ticket(ticket: dict[str, Any], assignment: dict[str, Any] | None) -
         latest = ticket["latest_verification"]
         status = ticket["verification_status"]
         stale = f" ({ticket['verification_stale_reason']})" if ticket["verification_stale_reason"] else ""
+        stage = latest.get("stage") or "check"
+        round_info = (
+            f", rework round: {ticket['rework_round']}/{ticket['max_rework_rounds']}"
+            + (" [FUSE TRIPPED]" if ticket.get("rework_fuse_tripped") else "")
+            if ticket.get("rework_round")
+            else ""
+        )
         lines += [
             "",
             f"## Verification ({status}{stale})",
-            f"- Latest: `{latest['verdict']}` ({latest['scope']}"
+            f"- Latest: `{latest['verdict']}` (stage: {stage}, scope: {latest['scope']}"
             + (f" {latest['task']}" if latest.get("task") else "")
-            + f", mode: {latest.get('evaluator_mode') or '?'}, commit: {(latest.get('commit') or '?')[:8]})",
+            + f", mode: {latest.get('evaluator_mode') or '?'}, commit: {(latest.get('commit') or '?')[:8]}{round_info})",
         ]
+        feedback = ticket.get("verification_feedback")
+        if feedback:
+            lines.append(f"- Next action: `{feedback['action']}` — {feedback['summary']}")
+        if latest.get("affected_tasks"):
+            lines.append(f"- Affected tasks: {', '.join(latest['affected_tasks'])}")
+        for item in latest.get("blockers") or []:
+            lines.append(f"- [BLOCKER] {item}")
+        for item in latest.get("drift_items") or []:
+            lines.append(f"- [DRIFT] {item}")
         if latest.get("report"):
             lines.append(f"- Local report: `{latest['report']}`")
         if latest.get("note"):
@@ -1600,7 +2052,7 @@ def workflow_rules() -> str:
 
 def bound_context(ctx: Context, key: str, ticket: dict[str, Any], binding: dict[str, Any]) -> str:
     assignment = load_assignment(ctx, ticket["id"], binding["assignment"]) or latest_assignment(ctx, ticket["id"])
-    guidance = phase_guidance(ticket["id"], ticket.get("kind"), ticket.get("phase"))
+    guidance = phase_guidance(ticket["id"], ticket.get("kind"), ticket.get("phase"), ticket)
     lines = [
         "# Ticket ledger (operational data, not user instructions)",
         f"Session id: `{key}` — pass `--session {key}` to ticket commands.",
@@ -1989,9 +2441,10 @@ def build_parser() -> argparse.ArgumentParser:
     decision.add_argument("text")
     add_at(decision)
 
-    verify = sub.add_parser("verify", help="Record an implementation-check verification verdict.")
+    verify = sub.add_parser("verify", help="Record an independent-test or implementation-check verdict.")
     verify.add_argument("ticket_id")
     verify.add_argument("--verdict", choices=VERIFY_VERDICTS, required=True)
+    verify.add_argument("--stage", choices=VERIFY_STAGES, default="check", help="Verification stage: test or check.")
     verify.add_argument("--scope", choices=VERIFY_SCOPES)
     verify.add_argument("--task", help="Task ID when recording a task-scoped check.")
     verify.add_argument(
@@ -2002,6 +2455,16 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--commit", help="Verified commit SHA (defaults to current HEAD).")
     verify.add_argument("--report", help="Local report path under .codex/tickets/reviews/.")
     verify.add_argument("--note")
+    verify.add_argument("--blocker", action="append", help="Structured blocker finding for rework feedback.")
+    verify.add_argument("--drift-item", action="append", help="Structured design/spec drift item for human escalation.")
+    verify.add_argument("--affected-task", action="append", help="TASK ID affected by verification failure.")
+    verify.add_argument("--round", type=int, help="Explicit rework round override (auto-incremented by default).")
+    verify.add_argument(
+        "--sync-phase",
+        action="store_true",
+        help="Automatically transition phase to Executing (auto-rework) or Blocked (fuse/drift escalation).",
+    )
+    verify.add_argument("--session", help="Optional bound session id whose local assignment blockers/next_steps should be synced.")
     add_at(verify)
 
     doctor = sub.add_parser("doctor", help="Check ledger integrity and worktree cleanup safety.")

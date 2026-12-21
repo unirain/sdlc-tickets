@@ -15,6 +15,7 @@ EVAL_INTENT = ROOT / "skills/intent-readiness/scripts/evaluate_intent.py"
 EVAL_SPEC = ROOT / "skills/spec-readiness/scripts/evaluate_spec.py"
 EVAL_PLAN = ROOT / "skills/plan-readiness/scripts/evaluate_plan.py"
 CHECK_IMPL = ROOT / "skills/implementation-check/scripts/check_implementation.py"
+PRETOOL_GUARD = ROOT / "skills/implementation-check/scripts/pretool_guard.py"
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test",
@@ -399,3 +400,246 @@ def test_check_implementation_clean_and_drift_detection(repo: Path) -> None:
     fix_res = run_py(CHECK_IMPL, repo, "fix-bug", "--project-root", str(repo))
     assert fix_res.returncode == 0
     assert json.loads(fix_res.stdout)["mode"] == "fix"
+
+
+def test_check_implementation_role_boundaries_and_readonly_fingerprint(repo: Path) -> None:
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "new", "role-demo", "--title", "Role demo")
+    plan_dir = repo / "docs/plans/role-demo"
+    (plan_dir / "intent.md").write_text("# Intent\n", encoding="utf-8")
+    (plan_dir / "spec.md").write_text("# Spec\n- `FR-001`: Work.\n", encoding="utf-8")
+    write_feature_plan_bundle(plan_dir, include_all_layers=True, prose_write_set=False)
+    commit_all(repo, "docs")
+    base_sha = git(repo, "rev-parse", "HEAD")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "mandate",
+        "role-demo",
+        "--doc",
+        "docs/plans/role-demo/spec.md",
+        "--task",
+        "TASK-001",
+        "--base",
+        base_sha,
+    )
+    (repo / "src/app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+    commit_all(repo, "builder impl")
+    pre_test_sha = git(repo, "rev-parse", "HEAD")
+
+    # 1. independent-tester adding a valid test passes test-only write boundary.
+    (repo / "tests/test_outer.py").write_text("def test_outer():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+    ok_tester = run_py(
+        CHECK_IMPL,
+        repo,
+        "role-demo",
+        "--project-root",
+        str(repo),
+        "--enforce-role",
+        "independent-tester",
+        "--since",
+        pre_test_sha,
+    )
+    assert ok_tester.returncode == 0, ok_tester.stdout + ok_tester.stderr
+    assert json.loads(ok_tester.stdout)["role_boundary_check"]["ok"] is True
+
+    # 2. independent-tester modifying production code OR weakening an existing test fails deterministically.
+    (repo / "src/app.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+    (repo / "tests/test_app.py").write_text("def test_add():\n    assert True\n", encoding="utf-8")
+    bad_tester = run_py(
+        CHECK_IMPL,
+        repo,
+        "role-demo",
+        "--project-root",
+        str(repo),
+        "--enforce-role",
+        "independent-tester",
+        "--since",
+        pre_test_sha,
+    )
+    assert bad_tester.returncode == 1
+    rules = {v["rule"] for v in json.loads(bad_tester.stdout)["role_boundary_check"]["violations"]}
+    assert "test-only-write-boundary" in rules
+    assert "weakened-test-net-loss" in rules
+
+    # Restore clean commit for read-only implementation-checker fingerprint test.
+    git(repo, "checkout", "--", "src/app.py", "tests/test_app.py")
+    commit_all(repo, "commit valid outer test")
+
+    step0 = json.loads(run_py(CHECK_IMPL, repo, "role-demo", "--project-root", str(repo)).stdout)
+    fp = step0["git"]["worktree_fingerprint"]
+    assert len(fp) == 64
+
+    # Writing local review report + ledger event does NOT mutate worktree_fingerprint.
+    reviews = repo / ".codex/tickets/reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    (reviews / "role-demo-check-12345678.md").write_text("# Report\n", encoding="utf-8")
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "decision", "role-demo", "Ledger note")
+    still_clean = run_py(
+        CHECK_IMPL,
+        repo,
+        "role-demo",
+        "--project-root",
+        str(repo),
+        "--enforce-role",
+        "implementation-checker",
+        "--expect-fingerprint",
+        fp,
+    )
+    assert still_clean.returncode == 0, still_clean.stdout
+
+    # Secretly editing production code during read-only check trips fingerprint verification.
+    (repo / "src/app.py").write_text("# sneaky edit\n", encoding="utf-8")
+    mutated = run_py(
+        CHECK_IMPL,
+        repo,
+        "role-demo",
+        "--project-root",
+        str(repo),
+        "--enforce-role",
+        "implementation-checker",
+        "--expect-fingerprint",
+        fp,
+    )
+    assert mutated.returncode == 1
+    assert any(
+        v["rule"] == "readonly-fingerprint-mismatch"
+        for v in json.loads(mutated.stdout)["role_boundary_check"]["violations"]
+    )
+
+
+def run_guard(cwd: Path, event: dict, *extra_args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(PRETOOL_GUARD), "--project-root", str(cwd), *extra_args],
+        input=json.dumps(event),
+        cwd=cwd,
+        env=env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_pretool_guard_enforces_role_and_mandate_boundaries(repo: Path) -> None:
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "new",
+        "guard-demo",
+        "--title",
+        "Guard",
+        "--attach",
+        "--session",
+        "gs-1",
+    )
+    plan_dir = repo / "docs/plans/guard-demo"
+    (plan_dir / "spec.md").write_text("# Spec\n", encoding="utf-8")
+    write_feature_plan_bundle(plan_dir, include_all_layers=True, prose_write_set=False)
+    commit_all(repo, "docs")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "mandate",
+        "guard-demo",
+        "--doc",
+        "docs/plans/guard-demo/spec.md",
+        "--task",
+        "TASK-001",
+    )
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "phase", "guard-demo", "Executing")
+
+    # Builder: allowed to edit src/app.py, blocked from Protected surface src/auth.py & locked Mandate spec.md.
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Edit", "session_id": "gs-1", "tool_input": {"file_path": "src/app.py"}},
+            "--role",
+            "builder",
+        ).returncode
+        == 0
+    )
+    prot_res = run_guard(
+        repo,
+        {"tool_name": "Edit", "session_id": "gs-1", "tool_input": {"file_path": "src/auth.py"}},
+        "--role",
+        "builder",
+    )
+    assert prot_res.returncode == 2 and "Protected surface" in prot_res.stderr
+    mandate_res = run_guard(
+        repo,
+        {"tool_name": "Write", "session_id": "gs-1", "tool_input": {"file_path": "docs/plans/guard-demo/spec.md"}},
+        "--role",
+        "builder",
+    )
+    assert mandate_res.returncode == 2 and "Mandate" in mandate_res.stderr
+
+    # independent-tester: allowed in tests/ and .codex/tickets/reviews/, blocked in src/.
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Write", "session_id": "gs-1", "tool_input": {"file_path": "tests/test_e2e.py"}},
+            "--role",
+            "independent-tester",
+        ).returncode
+        == 0
+    )
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Write", "session_id": "gs-1", "tool_input": {"file_path": ".codex/tickets/reviews/r.md"}},
+            "--role",
+            "independent-tester",
+        ).returncode
+        == 0
+    )
+    prod_block = run_guard(
+        repo,
+        {"tool_name": "Edit", "session_id": "gs-1", "tool_input": {"file_path": "src/app.py"}},
+        "--role",
+        "independent-tester",
+    )
+    assert prod_block.returncode == 2 and "test-only" in prod_block.stderr
+
+    # implementation-checker & readiness-evaluator: read-only on repo + blocks mutating bash, allows reviews/ & read-only bash.
+    for ro_role in ("implementation-checker", "readiness-evaluator"):
+        assert (
+            run_guard(
+                repo,
+                {"tool_name": "Write", "session_id": "gs-1", "tool_input": {"file_path": ".codex/tickets/reviews/a.md"}},
+                "--role",
+                ro_role,
+            ).returncode
+            == 0
+        )
+        assert (
+            run_guard(
+                repo,
+                {"tool_name": "Edit", "session_id": "gs-1", "tool_input": {"file_path": "tests/test_app.py"}},
+                "--role",
+                ro_role,
+            ).returncode
+            == 2
+        )
+        assert (
+            run_guard(
+                repo,
+                {"tool_name": "Bash", "session_id": "gs-1", "tool_input": {"command": "pytest tests/ -q"}},
+                "--role",
+                ro_role,
+            ).returncode
+            == 0
+        )
+        assert (
+            run_guard(
+                repo,
+                {"tool_name": "Bash", "session_id": "gs-1", "tool_input": {"command": "sed -i 's/a/b/' src/app.py"}},
+                "--role",
+                ro_role,
+            ).returncode
+            == 2
+        )

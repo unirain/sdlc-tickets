@@ -476,6 +476,7 @@ def test_plugin_bundle_and_project_installer(repo: Path) -> None:
     assert (plugin_dir / "skills/readiness-eval/SKILL.md").is_file()
     assert (plugin_dir / "skills/independent-test/SKILL.md").is_file()
     assert (plugin_dir / "skills/implementation-check/scripts/check_implementation.py").is_file()
+    assert (plugin_dir / "skills/implementation-check/scripts/pretool_guard.py").is_file()
     assert (plugin_dir / "agents/implementation-checker.md").is_file()
 
     codex_hooks = json.loads((repo / ".codex/hooks.json").read_text(encoding="utf-8"))
@@ -620,3 +621,204 @@ def test_verifying_gate_staleness_and_fix_soft_warning(repo: Path, tmp_path: Pat
     fix_done = ok(repo, "phase", "fix-soft", "Done")
     assert fix_done["phase"] == "Done"
     assert any("without a fresh passing verification" in w for w in fix_done.get("warnings", []))
+
+
+def test_verifying_feedback_loop_auto_rework_fuse_and_drift_escalation(repo: Path, tmp_path: Path) -> None:
+    ok(repo, "new", "feat-loop", "--title", "Feedback loop", "--attach", "--session", "loop-1")
+    plan_dir = repo / "docs/plans/feat-loop"
+    (plan_dir / "spec.md").write_text("# Spec v1\n", encoding="utf-8")
+    ok(repo, "mandate", "feat-loop", "--doc", "docs/plans/feat-loop/spec.md", "--task", "TASK-001")
+    ok(repo, "phase", "feat-loop", "Executing")
+    (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+    ok(repo, "task", "feat-loop", "TASK-001", "--status", "Done")
+    ok(repo, "phase", "feat-loop", "Verifying")
+    commit_all(repo, "initial impl")
+
+    # 1. Outer-loop independent-test failure feeds structured blockers back and syncs phase -> Executing (round 1/2).
+    test_fail = ok(
+        repo,
+        "verify",
+        "feat-loop",
+        "--stage",
+        "test",
+        "--verdict",
+        "fail-rework",
+        "--blocker",
+        "tests/test_e2e.py:12 — empty input returns 500 instead of 400",
+        "--affected-task",
+        "TASK-001",
+        "--report",
+        ".codex/tickets/reviews/feat-loop-test-11111111.md",
+        "--note",
+        "E2E empty input failed",
+        "--sync-phase",
+        "--session",
+        "loop-1",
+    )
+    assert test_fail["stage"] == "test"
+    assert test_fail["rework_round"] == 1
+    assert test_fail["rework_fuse_tripped"] is False
+    assert test_fail["next_action"] == "auto-rework"
+    assert test_fail["auto_rework_allowed"] is True
+    assert test_fail["phase_synced"] == "Executing"
+    assert test_fail["handoff_updated"] is True
+    assert "AUTO-REWORK REQUIRED" in test_fail["guidance"]
+
+    # SessionStart Hook & show immediately surface structured blockers and local report path.
+    hook_rework = ok(
+        repo,
+        "hook",
+        "--runtime",
+        "claude",
+        event={"hook_event_name": "SessionStart", "source": "resume", "session_id": "loop-1"},
+    )
+    ctx_rework = hook_rework["hookSpecificOutput"]["additionalContext"]
+    assert "AUTO-REWORK REQUIRED" in ctx_rework
+    assert "empty input returns 500 instead of 400" in ctx_rework
+    assert "feat-loop-test-11111111.md" in ctx_rework
+
+    # 2. Builder fixes code in Executing -> Hook detects rework edits and guides re-verifying.
+    (repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+    commit_all(repo, "rework round 1 fix")
+    hook_after_edit = ok(
+        repo,
+        "hook",
+        "--runtime",
+        "claude",
+        event={"hook_event_name": "SessionStart", "source": "resume", "session_id": "loop-1"},
+    )
+    assert "Auto-rework in progress" in hook_after_edit["hookSpecificOutput"]["additionalContext"]
+
+    # 3. Re-enter Verifying -> independent-test passes -> status is tests-passed (still blocks Done until check passes).
+    ok(repo, "phase", "feat-loop", "Verifying")
+    test_pass = ok(
+        repo,
+        "verify",
+        "feat-loop",
+        "--stage",
+        "test",
+        "--verdict",
+        "pass",
+        "--report",
+        ".codex/tickets/reviews/feat-loop-test-22222222.md",
+        "--note",
+        "All outer-loop tests green",
+    )
+    assert test_pass["next_action"] == "proceed-to-check"
+    assert test_pass["next_skill"] == "implementation-check"
+    assert tickets(repo)["feat-loop"]["verification_status"] == "tests-passed"
+    assert run(repo, "phase", "feat-loop", "Done").returncode == 2
+
+    # 4. implementation-check fails -> round 2/2 auto-rework still allowed and transitions to Executing.
+    check_fail_2 = ok(
+        repo,
+        "verify",
+        "feat-loop",
+        "--stage",
+        "check",
+        "--verdict",
+        "fail-rework",
+        "--blocker",
+        "app.py:1 — missing idempotency guard",
+        "--sync-phase",
+    )
+    assert check_fail_2["rework_round"] == 2
+    assert check_fail_2["rework_fuse_tripped"] is False
+    assert check_fail_2["next_action"] == "auto-rework"
+    assert check_fail_2["phase_synced"] == "Executing"
+
+    # 5. A 3rd consecutive fail-rework trips the 2-round fuse and halts in Blocked for human escalation.
+    (repo / "app.py").write_text("X = 3\n", encoding="utf-8")
+    ok(repo, "phase", "feat-loop", "Verifying")
+    commit_all(repo, "rework round 2 fix")
+    check_fail_3 = ok(
+        repo,
+        "verify",
+        "feat-loop",
+        "--stage",
+        "check",
+        "--verdict",
+        "fail-rework",
+        "--blocker",
+        "app.py:1 — race condition persists",
+        "--sync-phase",
+    )
+    assert check_fail_3["rework_round"] == 3
+    assert check_fail_3["rework_fuse_tripped"] is True
+    assert check_fail_3["next_action"] == "escalate-fuse"
+    assert check_fail_3["auto_rework_allowed"] is False
+    assert check_fail_3["phase_synced"] == "Blocked"
+    assert any("fuse tripped" in w.lower() for w in check_fail_3["warnings"])
+
+    hook_fuse = ok(
+        repo,
+        "hook",
+        "--runtime",
+        "claude",
+        event={"hook_event_name": "SessionStart", "source": "resume", "session_id": "loop-1"},
+    )
+    assert "REWORK FUSE TRIPPED" in hook_fuse["hookSpecificOutput"]["additionalContext"]
+
+    # 6. Design/Spec drift immediately halts in Blocked (never auto-reworked) and surfaces structured drift items.
+    ok(repo, "phase", "feat-loop", "Verifying")
+    drift = ok(
+        repo,
+        "verify",
+        "feat-loop",
+        "--stage",
+        "check",
+        "--verdict",
+        "fail-drift",
+        "--drift-item",
+        "DEC-001: bypassed repository layer",
+        "--report",
+        ".codex/tickets/reviews/feat-loop-check-drift.md",
+        "--sync-phase",
+        "--session",
+        "loop-1",
+    )
+    assert drift["next_action"] == "escalate-drift"
+    assert drift["auto_rework_allowed"] is False
+    assert drift["phase_synced"] == "Blocked"
+    assert "DRIFT ESCALATION" in drift["guidance"]
+    assert "DEC-001: bypassed repository layer" in drift["guidance"]
+
+    # Board renders feedback & drift state cleanly.
+    board_out = tmp_path / "loop-board.html"
+    board_json = tmp_path / "loop-board.json"
+    ok(repo, "board", "--output", str(board_out), "--json-output", str(board_json))
+    board_ticket = json.loads(board_json.read_text(encoding="utf-8"))["tickets"][0]
+    assert board_ticket["verification_feedback"]["action"] == "escalate-drift"
+    assert board_ticket["verification_feedback"]["drift_items"] == ["DEC-001: bypassed repository layer"]
+
+    # 7. Refreshing mandate after human Choice B resets rework counter and fuse cleanly.
+    (plan_dir / "spec.md").write_text("# Spec v2 (revised)\n", encoding="utf-8")
+    ok(repo, "mandate", "feat-loop", "--doc", "docs/plans/feat-loop/spec.md", "--task", "TASK-001")
+    after_mandate = tickets(repo)["feat-loop"]
+    assert after_mandate["rework_round"] == 0
+    assert after_mandate["rework_fuse_tripped"] is False
+
+    # 8. Final passing check clears blockers and unblocks Done.
+    ok(repo, "phase", "feat-loop", "Verifying")
+    commit_all(repo, "revised mandate and impl")
+    final_pass = ok(
+        repo,
+        "verify",
+        "feat-loop",
+        "--stage",
+        "check",
+        "--verdict",
+        "pass",
+        "--session",
+        "loop-1",
+        "--note",
+        "Aligned with Spec v2",
+    )
+    assert final_pass["next_action"] == "ready-for-acceptance"
+    assert final_pass["rework_round"] == 0
+    assert final_pass["handoff_updated"] is True
+    cur = ok(repo, "current", "--session", "loop-1")
+    assert cur["assignment"]["blockers"] == []
+    commit_all(repo, "record final verification")
+    ok(repo, "phase", "feat-loop", "Done")
+    assert tickets(repo)["feat-loop"]["phase"] == "Done"

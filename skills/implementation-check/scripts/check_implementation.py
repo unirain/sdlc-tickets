@@ -57,6 +57,10 @@ def bullet_value(text: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def strip_dot_slash(path: str) -> str:
+    return re.sub(r"^(?:\./)+", "", path.replace("\\", "/")).lstrip("/")
+
+
 def extract_path_patterns(raw: str) -> list[str]:
     text = raw.strip()
     if not text:
@@ -69,7 +73,7 @@ def extract_path_patterns(raw: str) -> list[str]:
         candidates = [part.strip() for part in re.split(r"[,;\n]+", text) if part.strip()]
     patterns: list[str] = []
     for item in candidates:
-        cleaned = re.sub(r"\s+\([^)]*\)\s*$", "", item).strip().lstrip("./")
+        cleaned = strip_dot_slash(re.sub(r"\s+\([^)]*\)\s*$", "", item).strip())
         cleaned = re.sub(r"^(?:new|modified|deleted|updated)\s*:\s*", "", cleaned, flags=re.I)
         if not cleaned or cleaned.lower() in {"none", "n/a"}:
             continue
@@ -84,8 +88,8 @@ def extract_path_patterns(raw: str) -> list[str]:
 
 
 def matches_pattern(path: str, pattern: str) -> bool:
-    norm_path = path.lstrip("./")
-    norm_pat = pattern.lstrip("./")
+    norm_path = strip_dot_slash(path)
+    norm_pat = strip_dot_slash(pattern)
     if not norm_pat:
         return False
     if norm_pat.endswith("/"):
@@ -102,7 +106,7 @@ def matches_pattern(path: str, pattern: str) -> bool:
 
 
 def is_ledger_or_local_path(path: str, ticket_id: str) -> bool:
-    norm = path.lstrip("./")
+    norm = strip_dot_slash(path)
     if norm.startswith(".codex/"):
         return True
     if re.fullmatch(r"docs/plans/[^/]+/ticket-events/[^/]+\.json", norm):
@@ -111,13 +115,13 @@ def is_ledger_or_local_path(path: str, ticket_id: str) -> bool:
 
 
 def is_ticket_plan_doc(path: str, ticket_id: str) -> bool:
-    norm = path.lstrip("./")
+    norm = strip_dot_slash(path)
     prefix = f"docs/plans/{ticket_id}/"
     return norm.startswith(prefix) and not norm.startswith(prefix + "ticket-events/")
 
 
 def is_test_path(path: str, planned_tests: list[str]) -> bool:
-    norm = path.lstrip("./")
+    norm = strip_dot_slash(path)
     if any(matches_pattern(norm, pat) for pat in planned_tests):
         return True
     return any(regex.search(norm) for regex in TEST_PATH_PATTERNS)
@@ -328,6 +332,120 @@ def collect_git_changes(
     }
 
 
+def compute_worktree_fingerprint(tickets_mod: Any, ctx: Any, ticket_id: str) -> str | None:
+    """Deterministic SHA-256 of non-ledger repo state (HEAD + tracked diffs + untracked files).
+
+    Used to prove pure read-only auditors (`implementation-checker`) made zero mutations
+    to production code, tests, configs, or approved docs even when Bash is available.
+    """
+    if not ctx.is_git:
+        return None
+    h = hashlib.sha256()
+    head = tickets_mod.git_out(ctx.root, "rev-parse", "HEAD") or ""
+    h.update(f"HEAD:{head}\n".encode("utf-8"))
+
+    status_raw = tickets_mod.git_out(ctx.root, "status", "--porcelain=v1", "--untracked-files=all") or ""
+    relevant_entries: list[tuple[str, str]] = []
+    for line in status_raw.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        path = line[3:].strip().strip('"')
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1].strip().strip('"')
+        if is_ledger_or_local_path(path, ticket_id):
+            continue
+        relevant_entries.append((code, path))
+
+    for code, path in sorted(relevant_entries):
+        h.update(f"STATUS:{code}:{path}\n".encode("utf-8"))
+        full = ctx.root / path
+        if full.is_file():
+            h.update(b"BYTES:")
+            h.update(full.read_bytes())
+            h.update(b"\n")
+        else:
+            h.update(b"MISSING\n")
+    return h.hexdigest()
+
+
+def check_role_boundaries(
+    tickets_mod: Any,
+    ctx: Any,
+    ticket_id: str,
+    role: str | None,
+    since_rev: str | None,
+    expect_fingerprint: str | None,
+    current_fingerprint: str | None,
+    planned_tests: list[str],
+) -> dict[str, Any]:
+    violations: list[dict[str, str]] = []
+    if expect_fingerprint and current_fingerprint != expect_fingerprint:
+        violations.append(
+            {
+                "rule": "readonly-fingerprint-mismatch",
+                "detail": (
+                    f"Worktree fingerprint changed during read-only audit "
+                    f"(expected {expect_fingerprint[:12]}, got {(current_fingerprint or 'none')[:12]})"
+                ),
+            }
+        )
+    if role == "implementation-checker" and not expect_fingerprint:
+        # Without an explicit baseline fingerprint, assert zero dirty non-ledger files in working tree.
+        wt = collect_git_changes(tickets_mod, ctx, None, "HEAD")
+        for item in wt["changed_files"]:
+            if not is_ledger_or_local_path(item["path"], ticket_id):
+                violations.append(
+                    {
+                        "rule": "readonly-dirty-worktree",
+                        "path": item["path"],
+                        "detail": f"Uncommitted non-ledger change present during implementation-checker audit: {item['path']}",
+                    }
+                )
+    elif role == "independent-tester":
+        delta_base = since_rev or (tickets_mod.git_out(ctx.root, "rev-parse", "HEAD") if ctx.is_git else None)
+        delta = collect_git_changes(tickets_mod, ctx, delta_base, "HEAD")
+        numstat = delta["numstat"]
+        for item in delta["changed_files"]:
+            path = item["path"]
+            if is_ledger_or_local_path(path, ticket_id):
+                continue
+            if not is_test_path(path, planned_tests):
+                violations.append(
+                    {
+                        "rule": "test-only-write-boundary",
+                        "path": path,
+                        "detail": f"independent-tester modified non-test file: {path}",
+                    }
+                )
+            else:
+                added, deleted = numstat.get(path, (0, 0))
+                if item["status"] == "D":
+                    violations.append(
+                        {
+                            "rule": "deleted-test-file",
+                            "path": path,
+                            "detail": f"independent-tester deleted test file: {path}",
+                        }
+                    )
+                elif deleted > added:
+                    violations.append(
+                        {
+                            "rule": "weakened-test-net-loss",
+                            "path": path,
+                            "detail": f"independent-tester caused net line loss (-{deleted}/+{added}) in {path}",
+                        }
+                    )
+    return {
+        "role": role,
+        "since": since_rev,
+        "expected_fingerprint": expect_fingerprint,
+        "current_fingerprint": current_fingerprint,
+        "ok": not violations,
+        "violations": violations,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ticket_id", help="Ticket slug under docs/plans/<ticket-id>")
@@ -342,6 +460,19 @@ def main(argv: list[str] | None = None) -> int:
         "--strict",
         action="store_true",
         help="Exit 1 when deterministic hard flags (mandate drift, protected hits, deleted tests) are present",
+    )
+    parser.add_argument(
+        "--enforce-role",
+        choices=("implementation-checker", "independent-tester"),
+        help="Deterministically enforce role write boundary (exits 1 on violation).",
+    )
+    parser.add_argument(
+        "--expect-fingerprint",
+        help="Baseline git.worktree_fingerprint captured before a read-only audit (exits 1 if mutated).",
+    )
+    parser.add_argument(
+        "--since",
+        help="Baseline commit SHA before independent-tester started editing tests (defaults to HEAD).",
     )
     args = parser.parse_args(argv)
 
@@ -462,6 +593,17 @@ def main(argv: list[str] | None = None) -> int:
     head_short = (git_info["head_commit"] or "working")[:8]
     suggested_report = str(reviews_dir / f"{ticket['id']}-check-{head_short}.md")
     review_md = ctx.root / "REVIEW.md"
+    worktree_fp = compute_worktree_fingerprint(tickets_mod, ctx, ticket["id"])
+    role_check = check_role_boundaries(
+        tickets_mod,
+        ctx,
+        ticket["id"],
+        args.enforce_role,
+        args.since,
+        args.expect_fingerprint,
+        worktree_fp,
+        planned_test_files,
+    )
 
     hard_flags: list[str] = []
     if mandate_drift:
@@ -470,6 +612,8 @@ def main(argv: list[str] | None = None) -> int:
         hard_flags.append(f"protected_surface_hits ({len(protected_hits)} file(s))")
     if deleted_test_files:
         hard_flags.append(f"deleted_test_files ({len(deleted_test_files)} file(s))")
+    if not role_check["ok"]:
+        hard_flags.append(f"role_boundary_violations ({len(role_check['violations'])})")
 
     payload = {
         "ticket": {
@@ -481,6 +625,17 @@ def main(argv: list[str] | None = None) -> int:
             "task_total": ticket["task_total"],
             "open_followups": ticket["open_followups"],
             "active_branches": ticket["active_branches"],
+            "verification_status": ticket.get("verification_status"),
+            "rework_round": ticket.get("rework_round", 0),
+            "max_rework_rounds": ticket.get("max_rework_rounds", 2),
+            "rework_fuse_tripped": ticket.get("rework_fuse_tripped", False),
+        },
+        "rework_context": {
+            "previous_rework_round": ticket.get("rework_round", 0),
+            "max_rework_rounds": ticket.get("max_rework_rounds", 2),
+            "rework_fuse_tripped": ticket.get("rework_fuse_tripped", False),
+            "latest_verification": ticket.get("latest_verification"),
+            "verification_feedback": ticket.get("verification_feedback"),
         },
         "mode": effective_mode,
         "task_filter": args.task,
@@ -488,6 +643,7 @@ def main(argv: list[str] | None = None) -> int:
             "base_commit": git_info["base_commit"],
             "head_commit": git_info["head_commit"],
             "working_tree_dirty": git_info["working_tree_dirty"],
+            "worktree_fingerprint": worktree_fp,
             "changed_file_count": len(relevant_changes),
             "changed_files": relevant_changes,
         },
@@ -507,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             "unplanned_files": unplanned_files,
             "protected_surface_hits": protected_hits,
         },
+        "role_boundary_check": role_check,
         "tests": {
             "planned_test_files": planned_test_files,
             "planned_commands": plan_contracts["planned_commands"],
@@ -524,6 +681,8 @@ def main(argv: list[str] | None = None) -> int:
         "has_hard_flags": bool(hard_flags),
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    if (args.enforce_role or args.expect_fingerprint) and not role_check["ok"]:
+        return 1
     if args.strict and hard_flags:
         return 1
     return 0

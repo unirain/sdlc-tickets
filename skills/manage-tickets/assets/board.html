@@ -167,18 +167,28 @@ const warns = (t) => {
   const out = [];
   if (t.uncommitted && t.uncommitted.length) out.push("有未提交的 ticket 事件");
   if (t.phase !== "Done" && t.phase !== "Cancelled") {
-    if (t.verification_status === "failed") out.push("实现验证未通过");
-    else if (t.verification_status === "stale") out.push("实现验证已过期");
+    const fb = t.verification_feedback;
+    if (t.verification_status === "failed") {
+      if (fb && fb.action === "escalate-drift") out.push("设计/规格偏离 · 待人工裁决");
+      else if (t.rework_fuse_tripped || (fb && fb.action === "escalate-fuse")) out.push("自动返工已熔断 · 待人工介入");
+      else out.push(`验证未通过 · 自动返工第 ${t.rework_round || 1}/${t.max_rework_rounds || 2} 轮`);
+    } else if (t.verification_status === "stale") out.push("实现验证已过期");
   }
   (t.problems || []).forEach((p) => out.push(p));
   return out;
 };
 const verifyBadge = (t) => {
   const s = t.verification_status;
+  const fb = t.verification_feedback;
   if (s === "verified") return '<span class="chip verified">✓ 已验证</span>';
   if (s === "verified-with-followups") return '<span class="chip verified">✓ 已验证(含跟进)</span>';
+  if (s === "tests-passed") return '<span class="chip info" title="外环测试已通过，等待 implementation-check">✓ 外环测试通过(待审计)</span>';
   if (s === "stale") return '<span class="chip vstale" title="' + esc(t.verification_stale_reason || "") + '">⚠ 验证已过期</span>';
-  if (s === "failed") return '<span class="chip warn" title="' + esc(t.verification_stale_reason || "") + '">✗ 验证未通过</span>';
+  if (s === "failed") {
+    if (fb && fb.action === "escalate-drift") return '<span class="chip warn" title="' + esc(t.verification_stale_reason || "") + '">⛔ 设计偏离(待裁决)</span>';
+    if (t.rework_fuse_tripped || (fb && fb.action === "escalate-fuse")) return '<span class="chip warn" title="' + esc(t.verification_stale_reason || "") + '">⛔ 返工熔断(待人工)</span>';
+    return '<span class="chip warn" title="' + esc(t.verification_stale_reason || "") + '">↻ 返工第 ' + esc(t.rework_round || 1) + '/' + esc(t.max_rework_rounds || 2) + ' 轮</span>';
+  }
   if (s === "task-only") return '<span class="chip info">单任务已检</span>';
   return "";
 };
@@ -368,7 +378,7 @@ function openDrawer(id, silent) {
         ${m.docs.map((d) => `<tr><td class="mono">${esc(d.path)}</td><td>${esc(d.status || "")}</td><td class="mono">${esc((d.sha256 || "").slice(0, 12))}</td></tr>`).join("")}
         </table>` : ""}${m.note ? `<div class="box" style="margin-top:6px">${esc(m.note)}</div>` : ""}<div class="meta" style="margin-top:6px">基线 ${esc(m.base || "?")} · 记录于 ${esc((m.at || "").slice(0, 10))}${(m.tasks || []).length ? ` · 已放行 ${esc(m.tasks.join(", "))}` : ""}</div>` : '<div class="meta">尚未记录</div>'}</section>
       <section><h4>任务 (${t.task_done}/${t.task_total})</h4>${tasks.length ? `<table>${tasks.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td><span class="pill ${esc(v.status)}">${esc(v.status)}</span></td><td>${esc(v.note || "")}</td><td class="meta">${esc(v.branch || "")}</td></tr>`).join("")}</table>` : '<div class="meta">无</div>'}</section>
-      ${(t.verifications || []).length ? `<section><h4>验证记录 (${esc(t.verification_status || "unverified")})</h4>${t.verification_stale_reason ? `<div class="alert" style="margin-top:0;margin-bottom:8px">⚠ ${esc(t.verification_stale_reason)}</div>` : ""}<table><tr><th>时间</th><th>裁决</th><th>范围</th><th>模式</th><th>提交 / 报告</th></tr>${t.verifications.slice().reverse().map((v) => `<tr><td class="nowrap mono">${esc((v.at || "").replace("T", " ").slice(0, 16))}</td><td><span class="pill ${esc(v.verdict)}">${esc(v.verdict)}</span></td><td>${esc(v.scope || "full")}${v.task ? ` ${esc(v.task)}` : ""}</td><td class="meta">${esc(v.evaluator_mode || "-")}</td><td><span class="mono">${esc((v.commit || "-").slice(0, 8))}</span>${v.note ? ` · ${esc(v.note)}` : ""}${v.report ? `<div class="meta mono">${esc(v.report)}</div>` : ""}</td></tr>`).join("")}</table></section>` : ""}
+      ${(t.verifications || []).length ? `<section><h4>验证记录 (${esc(t.verification_status || "unverified")}${t.rework_round ? ` · 返工 ${esc(t.rework_round)}/${esc(t.max_rework_rounds || 2)}${t.rework_fuse_tripped ? " 已熔断" : ""}` : ""})</h4>${t.verification_stale_reason ? `<div class="alert" style="margin-top:0;margin-bottom:8px">⚠ ${esc(t.verification_stale_reason)}</div>` : ""}${t.verification_feedback ? `<div class="box" style="margin-bottom:8px"><b>闭环动作：</b><span class="pill ${esc(t.verification_feedback.verdict || "")}">${esc(t.verification_feedback.action || "")}</span> ${esc(t.verification_feedback.summary || "")}${(t.verification_feedback.affected_tasks || []).length ? `<div class="meta" style="margin-top:4px">受影响任务：${esc(t.verification_feedback.affected_tasks.join(", "))}</div>` : ""}${(t.verification_feedback.blockers || []).length ? `<div style="margin-top:6px;color:var(--warn)"><b>Blockers</b>${list(t.verification_feedback.blockers)}</div>` : ""}${(t.verification_feedback.drift_items || []).length ? `<div style="margin-top:6px;color:var(--warn)"><b>设计/规格偏离</b>${list(t.verification_feedback.drift_items)}</div>` : ""}</div>` : ""}<table><tr><th>时间</th><th>阶段 / 裁决</th><th>范围</th><th>模式</th><th>提交 / 报告</th></tr>${t.verifications.slice().reverse().map((v) => `<tr><td class="nowrap mono">${esc((v.at || "").replace("T", " ").slice(0, 16))}</td><td><span class="chip info">${esc(v.stage || "check")}</span> <span class="pill ${esc(v.verdict)}">${esc(v.verdict)}</span>${v.round ? ` <span class="meta">R${esc(v.round)}</span>` : ""}</td><td>${esc(v.scope || "full")}${v.task ? ` ${esc(v.task)}` : ""}</td><td class="meta">${esc(v.evaluator_mode || "-")}</td><td><span class="mono">${esc((v.commit || "-").slice(0, 8))}</span>${v.note ? ` · ${esc(v.note)}` : ""}${v.report ? `<div class="meta mono">${esc(v.report)}</div>` : ""}</td></tr>`).join("")}</table></section>` : ""}
       ${fus.length ? `<section><h4>Follow-ups</h4><table>${fus.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td><span class="pill ${esc(v.status)}">${esc(v.status)}</span></td><td>${esc(v.title)}</td></tr>`).join("")}</table></section>` : ""}
       ${(t.children || []).length ? `<section><h4>子 ticket</h4>${t.children.map((c) => `<span class="chip" style="cursor:pointer" data-goto="${esc(c)}">${esc(c)}</span>`).join(" ")}</section>` : ""}
       <section><h4>分支 / Worktree</h4>${branches.length ? `<table><tr><th>分支</th><th>基线</th><th>任务</th><th>合入</th></tr>${branches.map(([b, v]) => `<tr><td class="mono">${esc(b)}</td><td class="mono">${esc(v.base || "")}</td><td>${esc((v.tasks || []).join(", "))}</td><td class="nowrap">${v.integrated_at ? `✅ ${esc(v.into || "")} ${esc((v.commit || "").slice(0, 8))}` : "进行中"}</td></tr>`).join("")}</table>` : '<div class="meta">无</div>'}</section>

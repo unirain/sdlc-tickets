@@ -63,14 +63,20 @@ A decision is blocking when different reasonable answers change any of:
 
 - Status: NOT READY | READY FOR HUMAN REVIEW | APPROVED — READY FOR PLAN
 - Version: [exact version]
+- Artifact sha256: [from evaluate_spec.py]
+- Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
+- Review round: [1/2 | 2/2 | manual]
+- Local report: [.codex/tickets/reviews/<ticket>-spec-<sha8>.md or none]
 - Score: [0–100]
+- Findings: [BLOCKER/IMPORTANT/NIT with section/ID citations; max 5 nits]
 - Critical gaps: [none or list]
 - Proposed decisions awaiting approval: [none or list]
 - Assumptions requiring validation: [list]
 - Accepted risks/deferred matters: [list]
 - Contradictions with intent or parent spec: [none or list]
+- What was NOT checked: [explicit blind spots]
 - Recommendation: [one sentence]
 - Approval evidence: [pending or exact human statement]
 ```
 
-Use scoring as a diagnostic, never as permission to bypass judgment or human approval.
+Do not self-grade in the authoring context when isolated evaluation is available. Use scoring as a diagnostic, never as permission to bypass judgment or human approval.

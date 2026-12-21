@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import re
 import sys
@@ -143,7 +144,9 @@ def main() -> int:
     parser.add_argument("--type", choices=sorted(REQUIRED_HEADINGS))
     args = parser.parse_args()
 
-    text = args.path.read_text(encoding="utf-8")
+    raw_bytes = args.path.read_bytes()
+    text = raw_bytes.decode("utf-8")
+    artifact_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     work_type = args.type or detect_type(text)
     if not work_type:
         print(json.dumps({"error": "Could not detect specification type; pass --type."}, indent=2))
@@ -182,6 +185,7 @@ def main() -> int:
 
     result = {
         "type": work_type,
+        "artifact_sha256": artifact_sha256,
         "heading_coverage": coverage,
         "structurally_complete": structurally_complete,
         "missing_headings": missing_headings,
@@ -193,7 +197,7 @@ def main() -> int:
         "human_approval_recorded": approval_recorded,
         "approval_evidence_pending": approval_evidence_pending,
         "ready_for_plan": False,
-        "note": "Semantic review, source verification, feasibility, and explicit human approval of the exact version remain required.",
+        "note": "Independent cold-context semantic evaluation (readiness-eval), source verification, feasibility, and explicit human approval of the exact version remain required.",
     }
     print(json.dumps(result, indent=2))
     return 0 if structurally_complete else 1

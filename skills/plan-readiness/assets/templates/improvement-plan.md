@@ -46,6 +46,17 @@ Base revision: [Verified revision]
 
 ## Tests, Evals, and Acceptance Evidence
 
+### Test Strategy and Boundary Matrix
+
+| Layer | Scope & target cases | Real vs. mock boundary | Owner (Builder TASK / Independent Test) | Command & pass signal |
+|---|---|---|---|---|
+| Unit | [Logic/instrumentation tests or Not applicable — reason] | [Isolated IO] | [Builder `TASK-*`] | [Command → healthy output] |
+| Functional | [Preserved business behavior or Not applicable — reason] | [Real domain logic] | [Builder + `independent-test`] | [Command → healthy output] |
+| Integration | [Measurement pipeline / module contracts or Not applicable — reason] | [Real integration boundary] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| Smoke | [Boot and critical path sanity check] | [Minimal near-real runtime] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| E2E | [End-to-end workload / UX verification or Not applicable — reason] | [Equivalent benchmark environment] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| Regression / Benchmark / AI Eval | [Before/after delta, thresholds, invariants] | [Equivalent workload/population] | [Targeted `TASK` + `Verifying`] | [Command → threshold] |
+
 [Requirement-to-test/eval mapping, thresholds, before/after evidence, and statistical/observational limits.]
 
 ## Integration, Rollout, and Rollback

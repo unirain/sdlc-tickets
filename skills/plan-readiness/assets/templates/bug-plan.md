@@ -50,6 +50,17 @@ Base revision: [Verified revision]
 
 ## Tests, Evals, and Regression Evidence
 
+### Test Strategy and Boundary Matrix
+
+| Layer | Scope & target cases | Real vs. mock boundary | Owner (Builder TASK / Independent Test) | Command & pass signal |
+|---|---|---|---|---|
+| Unit | [Failing reproduction test first, then edge cases or Not applicable — reason] | [Minimal stubs; reproduce real defect] | [Builder `TASK-*`] | [Command → fails before fix, passes after] |
+| Functional | [Restored behavior & security/tenant checks or Not applicable — reason] | [Real domain logic; no core mocking] | [Builder + `independent-test`] | [Command → healthy output] |
+| Integration | [Affected module/data/contract boundary or Not applicable — reason] | [Real boundary] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| Smoke | [Affected entry point & critical path sanity check] | [Minimal near-real runtime] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| E2E | [User-facing reproduction & recovery or Not applicable — reason] | [Real flow] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| Regression | [Original failure + neighboring `Must Remain Unchanged` behavior] | [No weakening of existing assertions] | [Builder + `Verifying`] | [Command → healthy output] |
+
 [Original failure, neighboring behavior, security/tenant/data cases, commands, and thresholds.]
 
 ## Integration, Rollout, and Recovery

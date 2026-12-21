@@ -55,7 +55,12 @@ Use only after explicit human approval of the exact plan version, specification 
 
 - Status: NOT READY | READY FOR HUMAN REVIEW | APPROVED — READY TO IMPLEMENT
 - Plan/spec/base: [exact versions]
+- Bundle sha256: [from evaluate_plan.py]
+- Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
+- Review round: [1/2 | 2/2 | manual]
+- Local report: [.codex/tickets/reviews/<ticket>-plan-<sha8>.md or none]
 - Score: [0–100]
+- Findings: [BLOCKER/IMPORTANT/NIT with file/ID citations; max 5 nits]
 - Critical path: [summary]
 - Effective concurrency and bottleneck: [lanes and limiting factor]
 - Critical gaps/conflicts/cycles: [none or list]
@@ -63,8 +68,9 @@ Use only after explicit human approval of the exact plan version, specification 
 - Assumptions requiring validation: [list]
 - Accepted risks/deferred matters: [list]
 - Stale-baseline risk: [none or affected surfaces]
+- What was NOT checked: [explicit blind spots]
 - Recommendation: [one sentence]
 - Approval evidence: [pending or exact human statement]
 ```
 
-Use the score as a diagnostic, not as permission to mutate or bypass human review.
+Do not self-grade in the authoring context when isolated evaluation is available. Use the score as a diagnostic, not as permission to mutate or bypass human review.

@@ -88,6 +88,19 @@ Last updated: [Date]
 
 ## Quality and Evidence
 
+### Test Strategy and Boundary Matrix
+
+| Layer | Scope & target cases | Real vs. mock boundary | Owner (Builder TASK / Independent Test) | Command & pass signal |
+|---|---|---|---|---|
+| Unit | [Pure logic, edge/error branches or Not applicable — reason] | [Isolated IO/DB] | [Builder `TASK-*`] | [Command → healthy output] |
+| Functional | [Business rules `FR`/`BR`/`SEC` or Not applicable — reason] | [Real domain logic; no core mocking] | [Builder + `independent-test`] | [Command → healthy output] |
+| Integration | [Cross-module contracts, DB/migrations or Not applicable — reason] | [Real module/temp store] | [Integration `TASK` / `independent-test`] | [Command → healthy output] |
+| Smoke | [Startup, config/routing, critical path boot check] | [Minimal near-real runtime] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| E2E | [Cross-layer `AC-*` user flow or Not applicable — reason] | [Real flow; note sandboxed external side effects] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| Regression / NFR / AI Eval | [Unchanged-behavior guardrails, benchmarks, AI evals] | [Baseline conditions] | [Targeted `TASK` + `Verifying`] | [Command → healthy output] |
+
+### Requirement Verification Map
+
 | Spec requirement | Work items | Test/eval/inspection | Completion evidence | Release evidence |
 |---|---|---|---|---|
 | [ID] | [IDs] | [Evidence ID/command] | [Result] | [Gate] |

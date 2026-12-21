@@ -69,12 +69,18 @@ The human may resolve it, narrow scope to remove it, explicitly accept the risk,
 ## Intent Readiness
 
 - Status: NOT READY | READY FOR HUMAN APPROVAL | APPROVED — READY FOR SPEC
+- Artifact sha256: [from evaluate_intent.py]
+- Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
+- Review round: [1/2 | 2/2 | manual]
+- Local report: [.codex/tickets/reviews/<ticket>-intent-<sha8>.md or none]
 - Score: [0–100]
+- Findings: [BLOCKER/IMPORTANT/NIT with section citations; max 5 nits]
 - Critical gaps: [none or concise list]
 - Assumptions requiring validation: [list]
 - Accepted risks/deferred items: [list]
+- What was NOT checked: [explicit blind spots]
 - Recommendation: [one sentence]
 - Approval evidence: [pending or explicit human statement]
 ```
 
-Do not inflate scores to end the interview. Do not use a score as a substitute for judgment.
+Do not self-grade in the authoring context when isolated evaluation is available. Do not inflate scores to end the interview. Do not use a score as a substitute for judgment.

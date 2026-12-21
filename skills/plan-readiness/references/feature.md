@@ -13,10 +13,10 @@ Create one implementation-ready feature plan and its atomic task files. Inherit 
 ## Sequence
 
 1. stabilize or reuse shared contracts;
-2. add failing/acceptance tests or fixtures where practical;
-3. implement parallel-safe surfaces;
-4. integrate and run combined verification;
-5. validate security, permissions, tenant isolation, failure/recovery, and observability;
-6. roll out and monitor using the approved strategy.
+2. plan explicit test files inside each task's `Expected write set` (unit + local functional + targeted regression for fast Builder feedback);
+3. implement parallel-safe surfaces with inner-loop test verification;
+4. integrate and enter `Verifying`: run outer-loop black-box `Functional` (`AC-*`), `Integration`, `Smoke`, `E2E`, and full `Regression` tests (`independent-test`);
+5. run pure read-only `implementation-check` to verify test evidence, security/permissions/tenant isolation, observability, and alignment with `intent.md`, `spec.md`, `plan.md`, and design decisions (`DEC-*`);
+6. obtain human acceptance, integrate, and roll out using the approved strategy.
 
 Return to specification if the feature requires an unapproved architecture, behavior, data, permission, or external-contract change.

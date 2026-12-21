@@ -13,7 +13,7 @@ Use the applicable template and retain these concerns. Mark an irrelevant sectio
 5. **Workflows and states** — trigger, preconditions, primary path, alternate path, failure/recovery, end state, and side effects.
 6. **Requirements** — functional, business, data, integration, security, AI, operational, and non-functional requirements.
 7. **Architecture** — approved target architecture and technical decisions at the level appropriate to the work type.
-8. **Quality contract** — acceptance scenarios, tests, evals, performance, reliability, observability, rollout, rollback, and regression boundaries.
+8. **Quality contract** — acceptance scenarios (`AC-*`, each stating the required verification level such as Functional, Integration, Smoke, E2E, Regression, AI Eval, or Manual without prescribing concrete test file paths), tests, evals, performance, reliability, observability, rollout, rollback, and regression boundaries (`Must Remain Unchanged`).
 9. **Decision record** — inherited, approved, proposed, rejected, and deferred decisions with rationale and tradeoffs.
 10. **Assumptions, dependencies, risks, and open decisions** — kept distinct and owned.
 11. **Traceability and human approval** — map intent to requirements to verification, then require approval of the exact version.

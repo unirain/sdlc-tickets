@@ -56,9 +56,22 @@ Base revision: [Verified revision]
 
 ## Tests, Evals, and Evidence
 
-| Requirement | Unit | Integration | E2E | AI eval | Manual/inspection |
-|---|---|---|---|---|---|
-| [ID] | [Plan] | [Plan] | [Plan] | [Plan] | [Plan] |
+### Test Strategy and Boundary Matrix
+
+| Layer | Scope & target cases | Real vs. mock boundary | Owner (Builder TASK / Independent Test) | Command & pass signal |
+|---|---|---|---|---|
+| Unit | [Pure logic, edge/error branches or Not applicable — reason] | [Isolated IO/DB] | [Builder `TASK-*`] | [Command → healthy output] |
+| Functional | [Black-box `FR`/`BR`/`SEC` behavior or Not applicable — reason] | [Real domain logic; no core mocking] | [Builder + `independent-test`] | [Command → healthy output] |
+| Integration | [Cross-module/API/DB contracts or Not applicable — reason] | [Real modules / test store] | [Integration `TASK` / `independent-test`] | [Command → healthy output] |
+| Smoke | [Boot, config/routing, critical path sanity check] | [Minimal near-real runtime] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| E2E | [End-to-end `AC-*` flow or Not applicable — reason] | [Real flow; note sandboxed externals] | [`independent-test` / `Verifying`] | [Command → healthy output] |
+| Regression / NFR / AI Eval | [`Must Remain Unchanged` guards, perf/AI evals] | [Baseline conditions] | [Targeted `TASK` + `Verifying`] | [Command → healthy output] |
+
+### Requirement Verification Matrix
+
+| Requirement | Unit | Functional | Integration | Smoke | E2E | Regression / AI eval | Manual/inspection |
+|---|---|---|---|---|---|---|---|
+| [ID] | [Plan] | [Plan] | [Plan] | [Plan] | [Plan] | [Plan] | [Plan] |
 
 ## Integration, Rollout, and Rollback
 

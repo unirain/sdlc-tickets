@@ -7,6 +7,7 @@ This complements, but never replaces, semantic review or human approval.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -117,7 +118,9 @@ def main() -> int:
     parser.add_argument("--type", choices=sorted(REQUIRED))
     args = parser.parse_args()
 
-    text = args.path.read_text(encoding="utf-8")
+    raw_bytes = args.path.read_bytes()
+    text = raw_bytes.decode("utf-8")
+    artifact_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     work_type = args.type or detect_type(text)
     if not work_type:
         print(json.dumps({"error": "Could not detect intent type; pass --type."}, indent=2))
@@ -141,6 +144,7 @@ def main() -> int:
     structurally_complete = not missing and not empty and not unresolved
     result = {
         "type": work_type,
+        "artifact_sha256": artifact_sha256,
         "structural_coverage": coverage,
         "structurally_complete": structurally_complete,
         "missing_sections": missing,
@@ -148,7 +152,7 @@ def main() -> int:
         "unresolved_markers": unresolved,
         "human_approval_pending": approval_pending,
         "ready_for_spec": False,
-        "note": "Semantic rubric and explicit human approval are still required.",
+        "note": "Independent cold-context semantic evaluation (readiness-eval) and explicit human approval are still required.",
     }
     print(json.dumps(result, indent=2))
     return 0 if structurally_complete else 1

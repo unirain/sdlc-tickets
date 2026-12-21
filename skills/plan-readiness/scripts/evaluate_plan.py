@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import re
 import sys
@@ -79,6 +80,30 @@ TASK_HEADINGS = [
 WORK_ID = r"(?:PHASE|EN|EP|FEAT|IMPR|BUG|TASK|GATE)-\d{3}"
 WORK_ID_RE = re.compile(rf"\b({WORK_ID})\b")
 PLACEHOLDERS = [r"\[[^\]\n]+\](?!\()", r"\bTBD\b", r"\bTODO\b", r"\bFIXME\b", r"<[^>]+>"]
+TEST_SECTION_BY_TYPE = {
+    "project": "Quality and Evidence",
+    "feature": "Tests, Evals, and Evidence",
+    "improvement": "Tests, Evals, and Acceptance Evidence",
+    "bug": "Tests, Evals, and Regression Evidence",
+}
+EXPECTED_TEST_LAYERS = ("unit", "functional", "integration", "smoke", "e2e", "regression")
+PATH_LIKE_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.*{}-]*|[A-Za-z0-9_.-]+\.[A-Za-z0-9_*]+)")
+
+
+def parse_bullet_field(section_text: str, label: str) -> str:
+    match = re.search(rf"^\s*[-*]\s*{re.escape(label)}:\s*(.*?)\s*$", section_text, re.I | re.M)
+    return match.group(1).strip() if match else ""
+
+
+def has_machine_readable_paths(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    if cleaned.lower().startswith("none") or cleaned.lower().startswith("not applicable"):
+        return True
+    backticked = re.findall(r"`([^`]+)`", cleaned)
+    tokens = backticked or [part.strip() for part in re.split(r"[,;\s]+", cleaned) if part.strip()]
+    return any(PATH_LIKE_RE.search(token) for token in tokens)
 
 
 def parse_sections(text: str) -> dict[str, str]:
@@ -170,7 +195,15 @@ def main() -> int:
         print(json.dumps({"error": str(error)}, indent=2))
         return 2
 
-    texts = {path: path.read_text(encoding="utf-8") for path in paths}
+    raw_bytes = {path: path.read_bytes() for path in paths}
+    texts = {path: raw_bytes[path].decode("utf-8") for path in paths}
+    artifact_hashes = {
+        str(path): hashlib.sha256(raw_bytes[path]).hexdigest()
+        for path in sorted(paths, key=str)
+    }
+    bundle_digest = hashlib.sha256(
+        "\n".join(f"{path}:{digest}" for path, digest in sorted(artifact_hashes.items())).encode("utf-8")
+    ).hexdigest()
     master_text = texts[master]
     work_type = args.type or detect_type(master_text)
     if not work_type:
@@ -245,6 +278,20 @@ def main() -> int:
             for heading in TASK_HEADINGS:
                 if heading not in task_sections or not task_sections[heading].strip():
                     issues.append(f"missing or empty heading: {heading}")
+            if "Tests and Evals" in task_sections and task_sections["Tests and Evals"].strip():
+                tests_section = task_sections["Tests and Evals"]
+                test_files_val = (
+                    parse_bullet_field(tests_section, "Test files to add/update")
+                    or parse_bullet_field(tests_section, "Test files")
+                )
+                commands_val = parse_bullet_field(tests_section, "Commands")
+                if not substantive(commands_val):
+                    issues.append("missing or provisional test Commands in Tests and Evals")
+                if not substantive(test_files_val):
+                    issues.append("missing or provisional Test files to add/update in Tests and Evals")
+            write_set_raw = field(text, "Expected write set")
+            if substantive(write_set_raw) and not has_machine_readable_paths(write_set_raw):
+                issues.append("Expected write set should list concrete paths or globs")
             task_issues[direct_id] = issues
             parent_value = field(text, "Parent")
             parent_match = WORK_ID_RE.search(parent_value)
@@ -287,6 +334,12 @@ def main() -> int:
     evidence = evidence_match.group(1).strip() if evidence_match else ""
     approval_recorded = decision_approved and substantive(evidence) and evidence.lower() != "pending"
 
+    test_section_name = TEST_SECTION_BY_TYPE[work_type]
+    test_section_text = master_sections.get(test_section_name, "").lower()
+    missing_test_layers = [
+        layer for layer in EXPECTED_TEST_LAYERS if not re.search(rf"\b{re.escape(layer)}\b", test_section_text)
+    ]
+
     blocking_task_issues = {identifier: issues for identifier, issues in task_issues.items() if issues}
     task_plan_count = len(task_issues)
     missing_task_plans = task_plan_count == 0
@@ -295,16 +348,20 @@ def main() -> int:
         missing_headings, empty_headings, unresolved, duplicate_ids, missing_dependencies,
         cycles, worktree_collisions, write_set_collisions, missing_families,
         missing_metadata, missing_task_parents, missing_task_plans,
-        blocking_task_issues,
+        blocking_task_issues, missing_test_layers,
     ])
 
     result = {
         "type": work_type,
+        "artifact_sha256": artifact_hashes[str(master)],
+        "bundle_sha256": bundle_digest,
+        "artifact_hashes": artifact_hashes,
         "files_checked": len(paths),
         "heading_coverage": heading_coverage,
         "structurally_complete": structurally_complete,
         "missing_headings": missing_headings,
         "empty_headings": empty_headings,
+        "missing_test_layers": missing_test_layers,
         "unresolved_markers": unresolved,
         "duplicate_ids": duplicate_ids,
         "missing_dependencies": missing_dependencies,
@@ -319,7 +376,7 @@ def main() -> int:
         "missing_task_plans": missing_task_plans,
         "human_approval_recorded": approval_recorded,
         "ready_to_implement": False,
-        "note": "Semantic review, repository truth, safe capacity, and explicit human approval of the exact plan/spec/base remain required.",
+        "note": "Independent cold-context semantic evaluation (readiness-eval), repository truth, safe capacity, and explicit human approval of the exact plan/spec/base remain required.",
     }
     print(json.dumps(result, indent=2))
     return 0 if structurally_complete else 1

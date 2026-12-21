@@ -17,8 +17,8 @@ Repository: [Identity]
 Base revision: [Verified revision]
 Branch: [Proposed branch]
 Worktree: [Proposed worktree]
-Expected write set: [Paths/symbols/contracts]
-Protected files/surfaces: [Paths/contracts]
+Expected write set: [`path/to/code.py`, `tests/test_code.py` — machine-readable paths/globs]
+Protected files/surfaces: [`path/to/protected/*` or None — machine-readable paths/globs]
 Shared contracts: [IDs/paths or None]
 Delegation level: D0 | D1 | D2 | D3 | D4 | D5
 Monitoring level: M0 | M1 | M2 | M3 | M4
@@ -48,8 +48,11 @@ Human checkpoint: [Trigger or None]
 
 ## Tests and Evals
 
-- Commands: [Verified commands]
+- Test files to add/update: [`tests/path_to_test.py` (must be in Expected write set) or Not applicable — reason]
+- Test layers & real/mock boundary: [Unit/Functional/Regression; what must stay real vs. stubbed]
+- Commands: [Verified deterministic commands + healthy output signal]
 - Required cases: [Primary/edge/failure/security/regression]
+- Deferred to Verifying (independent-test): [Cross-module Integration / Smoke / E2E / black-box AC-* or None]
 - Pass thresholds: [Evidence]
 
 ## Completion Evidence

@@ -76,8 +76,8 @@ If repository access is absent, use `PROVISIONAL — REPOSITORY VERIFICATION REQ
 
 Every mandatory specification requirement must map to:
 
-1. at least one work item;
-2. verification through a test, eval, inspection, or operational proof;
+1. at least one work item with a machine-readable `Expected write set` (paths/globs) and explicit `Protected files/surfaces`;
+2. explicit test authoring and boundary definition across the six verification layers (`Unit`, `Functional`, `Integration`, `Smoke`, `E2E`, `Regression` + NFR/AI eval, or `Not applicable — [reason]`), split cleanly between inner-loop Builder `TASK`s and outer-loop `Verifying` (`independent-test` / `implementation-check`);
 3. completion evidence;
 4. release evidence when applicable.
 

@@ -1,6 +1,6 @@
 # SDLC Tickets (`sdlc-tickets`)
 
-面向 **Antigravity** 与 **Codex** 与 **Claude Code** 的端到端 **SDLC 研发流程插件**：用长期存在的 **Ticket 账本** 替代一次性 session 快照，让需求与修复在多 session、多 Git worktree、并行分支、合入主干与上下文压缩之间保持连续；内置 `Intent → Spec → Plan` 三阶段人工门禁、规范化原子提交以及研发可视化看板。
+面向 **Antigravity** 与 **Codex** 与 **Claude Code** 的端到端 **SDLC 研发流程插件**：用长期存在的 **Ticket 账本** 替代一次性 session 快照，让需求与修复在多 session、多 Git worktree、并行分支、合入主干与上下文压缩之间保持连续；内置 `Intent → Spec → Plan` 三阶段独立冷上下文评测与人工门禁、双环测试边界规范、`Executing → Verifying` 外环独立测试与纯只读防偏离审计、规范化原子提交以及研发可视化看板。
 
 ## 解决什么问题
 
@@ -18,11 +18,13 @@
         ├─ 纯问答 / 闲聊 / 问别的项目 ──▶ 保持未绑定，不写任何文件
         ├─ 延续已有工作线             ──▶ attach <ticket-id>（或在父 Ticket 下挂 Follow-up FU-001）
         └─ 开启全新工作线             ──▶ new <ticket-id>
-              ├─ feature：Intent ──▶ intent-readiness ──(人工批准)──▶ Spec
-              │           Spec   ──▶ spec-readiness   ──(人工批准)──▶ Plan
-              │           Plan   ──▶ plan-readiness   ──(人工批准)──▶ Executing
-              │           Executing ──▶ 开 worktree/分支 ──▶ TASK 随代码提交 ──▶ Verifying ──▶ integrate ──▶ Done
-              └─ fix：    Executing ──▶ 跳过 readiness，直接实施验证 ──▶ Done
+              ├─ feature：Intent ──▶ intent-readiness ──▶ [readiness-eval 独立评审] ──(人工批准)──▶ Spec
+              │           Spec   ──▶ spec-readiness   ──▶ [readiness-eval 独立评审] ──(人工批准)──▶ Plan
+              │           Plan   ──▶ plan-readiness（含 6 层测试边界）──▶ [readiness-eval 独立评审] ──(人工批准)──▶ Executing
+              │           Executing ──▶ 开 worktree/分支 ──▶ 编码 + 内环单测 + TASK 随代码提交 ──▶ Verifying
+              │           Verifying ──▶ [independent-test 外环独立黑盒测试] ──▶ [implementation-check 只读偏离审计 + verify]
+              │                     ──(人工验收)──▶ integrate ──▶ Done
+              └─ fix：    Executing ──▶ 跳过 readiness，直接修复与回归测试（可选轻量 implementation-check）──▶ Done
 ```
 
 ## 插件包含内容
@@ -34,11 +36,15 @@
 | `.claude-plugin/plugin.json` | Claude Code 插件清单（`skills/` 自动发现；含 `displayName`、关键词等元数据）。 |
 | `.claude-plugin/marketplace.json` | Claude Code 市场清单，支持 `/plugin marketplace add unirain/sdlc-tickets` 与 `/plugin install sdlc-tickets@unirain`。 |
 | `hooks/hooks.json` | Claude Code 的 `SessionStart`（`startup\|resume\|clear\|compact\|fork`）与 `PreCompact`（`manual\|auto`）Hook，通过 `${CLAUDE_PLUGIN_ROOT}` 定位脚本；规则文本随 Ticket 上下文注入；非 Git 目录静默跳过。 |
-| `rules/AGENTS.md` | 通用 SDLC 路由、阶段门禁与提交约束规则（Antigravity 启用插件即生效；Claude Code 由 `SessionStart` Hook 注入同一份文本）。 |
-| `skills/manage-tickets/` | Ticket 账本 CLI（`scripts/tickets.py`，零第三方依赖、纯 Python 标准库）、worktree 清理前检查 `doctor`、以及自包含 HTML 研发看板（`assets/board.html`）。 |
-| `skills/intent-readiness/` | 意图访谈、结构化校验与人工批准门禁（产出 `intent.md`）。 |
-| `skills/spec-readiness/` | 技术规格工作坊、一致性校验与人工批准门禁（产出 `spec.md`）。 |
-| `skills/plan-readiness/` | 依赖拆解、并行 lane 规划与人工批准门禁（产出 `plan.md`）。 |
+| `rules/AGENTS.md` | 通用 SDLC 路由、阶段门禁、独立评测与验证提交约束规则（Antigravity 启用插件即生效；Claude Code 由 `SessionStart` Hook 注入同一份文本）。 |
+| `agents/` | 插件级独立上下文角色定义：`readiness-evaluator`（只读文档评审）、`independent-tester`（仅写测试目录的外环测试）、`implementation-checker`（纯只读实现与设计偏离审计）。 |
+| `skills/manage-tickets/` | Ticket 账本 CLI（`scripts/tickets.py`，零第三方依赖、纯 Python 标准库）、`verify` 验证门禁、worktree 清理前检查 `doctor`、以及自包含 HTML 研发看板（`assets/board.html`）。 |
+| `skills/intent-readiness/` | 意图访谈、结构化校验、独立冷上下文评测与人工批准门禁（产出 `intent.md`）。 |
+| `skills/spec-readiness/` | 技术规格工作坊、一致性校验、独立冷上下文评测与人工批准门禁（产出 `spec.md`）。 |
+| `skills/plan-readiness/` | 依赖拆解、并行 lane 与 6 层测试边界规划、独立冷上下文评测与人工批准门禁（产出 `plan.md` 与 `plans/tasks/*.md`）。 |
+| `skills/readiness-eval/` | 独立冷上下文阶段评审 skill（支持 `context: fork` 与只读子 Agent）：禁止作者自评，绑定文档 SHA-256，5-Nit 上限，显式声明未检查项，本地落盘报告。 |
+| `skills/independent-test/` | 外环独立黑盒测试 skill（干净上下文、仅允许写测试目录、严禁改生产代码）：审计 Builder 单测并独立编写/执行 Functional / Integration / Smoke / E2E / Regression 测试。 |
+| `skills/implementation-check/` | 纯只读实现与设计偏离审计 skill（含确定性前置脚本 `scripts/check_implementation.py`）：校验 Mandate SHA-256、write-set/受保护面、防删弱测试、全量 Spec/Plan ID 与 `DEC-*` 设计思路一致性，记录 `tickets.py verify`。 |
 | `skills/commit-code-changes/` | 原子化本地 Git 提交，将新产生的 Ticket 事件文件与对应代码/文档放在同一个 commit。 |
 | `skills/board/` | 看板入口 skill：`/sdlc-tickets:board` 一条命令生成并打开看板，也说明实时 `serve` 与发布方式。 |
 | `codex/hooks.json.template` | Codex `SessionStart`（`startup\|resume\|compact`）与 `PreCompact` Hook 模板。 |
@@ -50,11 +56,11 @@
 
 1. **提交到 Git 的账本层** — `docs/plans/<ticket-id>/`
    - `ticket.md`：静态头信息（ID、类型、标题、父 Ticket、目标），创建后基本不改。
-   - `ticket-events/<时间戳>-<随机hex>.json`：**一条不可变事件一个文件**（`created`、`phase`、`mandate`、`branch`、`task`、`followup`、`integrated`、`handoff`、`decision`）。
+   - `ticket-events/<时间戳>-<随机hex>.json`：**一条不可变事件一个文件**（`created`、`phase`、`mandate`、`branch`、`task`、`followup`、`integrated`、`handoff`、`decision`、`verification`）。
    - 当前 Ticket 状态由脚本实时汇总**所有 worktree 工作区（含未提交事件）与所有本地分支树（`git ls-tree`）**中的事件文件并按文件名去重折叠得出。
    - **合并不冲突**：同一张 Ticket 在多个 worktree 并行推进时只新增不同事件文件；事件随代码一起合入主干（自动识别 `main` / `master`）。
-2. **本地共享的会话交接层（不提交）** — `<主 worktree>/.codex/tickets/`
-   - 通过 `git rev-parse --git-common-dir` 解析到主 worktree，所有 worktree 共享同一份 `sessions/`、`assignments/`、`checkpoints/`，清理 worktree 不会丢失交接记录。
+2. **本地共享的会话交接与评审报告层（不提交）** — `<主 worktree>/.codex/tickets/`
+   - 通过 `git rev-parse --git-common-dir` 解析到主 worktree，所有 worktree 共享同一份 `sessions/`、`assignments/`、`checkpoints/` 与 `reviews/`（阶段 Eval、独立测试与实现审计详细报告均放本地，不污染业务仓库 Git），清理 worktree 不会丢失记录。
 
 ## 安装方式
 
@@ -67,7 +73,7 @@ git clone https://github.com/unirain/sdlc-tickets.git
 ./sdlc-tickets/scripts/install.sh --project /path/to/your-repo --with-codex-hooks
 ```
 
-- **Antigravity**：自动发现并启用 `.agents/plugins/sdlc-tickets/`（含 5 个 skill、规则和 `SessionStart` Hook）。
+- **Antigravity**：自动发现并启用 `.agents/plugins/sdlc-tickets/`（含 9 个 skill、独立角色定义、规则和 `SessionStart` Hook）。
 - **Codex**：加 `--with-codex-hooks` 会同步生成 `.codex/hooks.json` 指向已安装的插件脚本；首次在 Codex 打开该仓库时运行一次 `/hooks` 信任即可。
 - **Claude Code**：安装目录已带 `.claude-plugin/` 与 `hooks/hooks.json`，但不会自动生效。个人可临时加载 `claude --plugin-dir .agents/plugins/sdlc-tickets`；团队请用第 3 节的「Claude Code 市场安装」，把 `enabledPlugins` 写进项目 `.claude/settings.json`，避免依赖本机绝对路径。
 
@@ -83,7 +89,7 @@ git clone https://github.com/unirain/sdlc-tickets.git
 
 ### 3. Claude Code
 
-仓库根目录已包含 Claude Code 原生清单（`.claude-plugin/` 与 `hooks/hooks.json`），安装后自动注册 5 个 skill 与 2 个 Hook。注意第 1 节的 `install.sh --project` 只是把清单复制到 `.agents/plugins/`，并不注册 Claude Code 插件——Claude Code 只从市场、`--plugin-dir` 或 `~/.claude/skills` 加载。
+仓库根目录已包含 Claude Code 原生清单（`.claude-plugin/`、`agents/` 与 `hooks/hooks.json`），安装后自动注册 9 个 skill、3 个独立只读/测试子 Agent 与 2 个 Hook。注意第 1 节的 `install.sh --project` 只是把清单复制到 `.agents/plugins/`，并不注册 Claude Code 插件——Claude Code 只从市场、`--plugin-dir` 或 `~/.claude/skills` 加载。
 
 #### 安装
 
@@ -129,14 +135,17 @@ claude --plugin-dir /path/to/sdlc-tickets
 python3 ~/.claude/plugins/cache/unirain/sdlc-tickets/0.1.0/skills/manage-tickets/scripts/tickets.py attach checkin-flow --session <session-id>
 ```
 
-3. **按阶段门禁推进。** `feature` Ticket 依次走 `intent-readiness` → `spec-readiness` → `plan-readiness`，每个门禁都停在你明确批准之后；`fix` 直接从 `Executing` 开始。5 个 skill 也可显式调用（Claude Code 中带插件前缀）：
+3. **按阶段门禁与独立验收推进。** `feature` Ticket 依次走 `intent-readiness` → `spec-readiness` → `plan-readiness`（每阶段人工批准前必须先经过干净上下文的 `readiness-eval`，禁止作者自评），实施完成后进入 `Verifying` 依次走 `independent-test`（仅写测试目录的外环黑盒测试）→ `implementation-check`（纯只读三通道防偏离审计 + `verify` 事件）；`fix` 直接从 `Executing` 开始，按需走轻量 check。9 个 skill 均可显式调用（Claude Code 中带插件前缀）：
 
 | Skill | 调用 | 用途 |
 |---|---|---|
-| `manage-tickets` | `/sdlc-tickets:manage-tickets` | 建单、绑定、交接、里程碑、看板 |
-| `intent-readiness` | `/sdlc-tickets:intent-readiness` | 意图访谈与人工批准（产出 `intent.md`） |
-| `spec-readiness` | `/sdlc-tickets:spec-readiness` | 技术规格工作坊与人工批准（产出 `spec.md`） |
-| `plan-readiness` | `/sdlc-tickets:plan-readiness` | 依赖拆解、并行 lane 规划（产出 `plan.md`） |
+| `manage-tickets` | `/sdlc-tickets:manage-tickets` | 建单、绑定、交接、里程碑、验证记录、看板 |
+| `intent-readiness` | `/sdlc-tickets:intent-readiness` | 意图访谈、独立评测与人工批准（产出 `intent.md`） |
+| `spec-readiness` | `/sdlc-tickets:spec-readiness` | 技术规格工作坊、独立评测与人工批准（产出 `spec.md`） |
+| `plan-readiness` | `/sdlc-tickets:plan-readiness` | 依赖拆解、并行 lane、6 层测试边界与独立评测（产出 `plan.md`） |
+| `readiness-eval` | `/sdlc-tickets:readiness-eval` | 独立冷上下文评审 `intent/spec/plan`（防作者自评） |
+| `independent-test` | `/sdlc-tickets:independent-test` | 外环独立黑盒测试（仅写测试目录，不改生产代码） |
+| `implementation-check` | `/sdlc-tickets:implementation-check` | 纯只读代码实证与 Intent/Spec/Plan 设计偏离审计 |
 | `commit-code-changes` | `/sdlc-tickets:commit-code-changes` | 原子提交，Ticket 事件随代码同一 commit |
 | `board` | `/sdlc-tickets:board` | 生成看板并直接打开 |
 
@@ -171,14 +180,18 @@ $TICKETS new <slug> --kind fix --parent <parent-id> --title "..."
 $TICKETS attach <ticket-id> --session <sid> --first-request "..."
 $TICKETS handoff --session <sid> --summary "..." --set-next-step "..." --milestone
 
-# 里程碑与 Worktree 生命周期
+# 里程碑、独立验证与 Worktree 生命周期
 $TICKETS phase <id> Spec|Plan|Executing|Verifying|Done
-$TICKETS mandate <id> --doc docs/plans/<id>/spec.md --task TASK-001 --task TASK-002
+$TICKETS mandate <id> --doc docs/plans/<id>/intent.md --doc docs/plans/<id>/spec.md --doc docs/plans/<id>/plan.md --task TASK-001 --task TASK-002
 $TICKETS branch <id> --task TASK-001 --purpose "..."
 $TICKETS task <id> TASK-001 --status Done --commit <sha>
+$TICKETS verify <id> --verdict pass|pass-with-followups|fail-rework|fail-drift --scope full --evaluator-mode isolated-subagent --report .codex/tickets/reviews/<id>-check-<sha8>.md --note "..."
 $TICKETS followup <id> --open "修复边界问题"
 $TICKETS integrate <id> --branch <feat-branch>
 $TICKETS doctor --before-cleanup /path/to/worktree
+
+# 确定性实现前检脚本（由 implementation-check / independent-test 调用）
+python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/check_implementation.py <id>
 
 # 研发看板
 $TICKETS board                    # 生成自包含静态 HTML（默认 .codex/tickets/board/index.html）
@@ -194,12 +207,12 @@ $TICKETS serve --port 8765        # 启动本地实时看板 http://127.0.0.1:87
 
 - 支持行内阶段筛选、关键词搜索、按类型（`feature` / `fix`）、进行中分支和风险提示筛选；
 - **已完成**泳道针对大量历史 Ticket 做了可扩展设计：支持近 30 天 / 近 90 天 / 全部时间筛选、卡片分页展开（默认 12 张，点击“再显示”增量加载）、按月分组的紧凑列表视图，以及“含已取消”开关；
-- 点击任意卡片或列表行可打开右侧详情抽屉，查看 Mandate 文档 SHA-256 指纹、TASK 进度、分支合入状态、最近本地交接记录与完整事件时间线。
+- 点击任意卡片或列表行可打开右侧详情抽屉，查看 Mandate 文档 SHA-256 指纹、TASK 进度、独立验证记录与过期提醒、分支合入状态、最近本地交接记录与完整事件时间线。
 
 ## 本地测试
 
 ```bash
-pytest tests/test_manage_tickets_skill.py -q
+pytest tests/ -q
 ```
 
-离线单测覆盖：事件折叠、跨 worktree 未合入进度可见性、多 lane 无冲突合并、`doctor` 清理前保护、`master` 默认分支识别、Antigravity 与 Codex Hook 协议、看板渲染与看板打开、Claude Code Hook 协议、以及 `install.sh` 端到端安装。
+离线单测覆盖：事件折叠、跨 worktree 未合入进度可见性、多 lane 无冲突合并、`verify` 验证记录与代码变更过期检测、`feature` 强门禁 / `fix` 软提示 `Done` 校验、`evaluate_intent/spec/plan.py` SHA-256 与测试边界校验、`check_implementation.py` 防篡改/越界/删弱测试/ID 清单、`doctor` 清理前保护、`master` 默认分支识别、Antigravity / Codex / Claude Code Hook 协议、看板渲染与打开、以及 `install.sh` 端到端安装。

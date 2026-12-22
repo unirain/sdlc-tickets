@@ -31,7 +31,7 @@ Verify the implementation from a **clean, independent context** separate from th
 1. **Load approved baselines (cold inputs).**
    - Inspect the Ticket via `tickets.py show <ticket-id>` and verify current Mandate docs.
    - Read `docs/plans/<ticket-id>/intent.md`, `spec.md` (especially `FR/BR/DR/IR/SEC/NFR/AI/OBS/AC` and `Must Remain Unchanged`), and `plan.md` + `plans/tasks/*.md` (especially the **Test Strategy & Boundary Matrix** and each task's `## Tests and Evals`).
-   - Run `python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.py <ticket-id>` to see actual changed files, touched tests, and any deleted/weakened test warnings.
+   - Run `python3 <skills-root>/implementation-check/scripts/check_implementation.py <ticket-id>` to see actual changed files, touched tests, and any deleted/weakened test warnings (`<skills-root>` is `.agents/skills` / `~/.agents/skills` in Codex, `.agents/plugins/sdlc-tickets/skills` in Antigravity, or `${CLAUDE_PLUGIN_ROOT}/skills` in Claude Code).
 2. **Audit Builder inner-loop tests first.**
    - Check whether every `TASK`'s `Test files to add/update` was actually created/updated.
    - Inspect changed test files for anti-patterns: happy-path-only coverage, core logic mocked out, assertions removed or loosened (`test_files_with_net_line_loss` / `deleted_test_files`), or brittle coupling to private implementation details.
@@ -49,7 +49,7 @@ Verify the implementation from a **clean, independent context** separate from th
 5. **Verify test-only write boundary deterministically.**
    - Before writing the verdict, run:
      ```bash
-     python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.py <ticket-id> \
+     python3 <skills-root>/implementation-check/scripts/check_implementation.py <ticket-id> \
        --enforce-role independent-tester --since <pre-test-head-sha>
      ```
    - It must exit `0`, proving that zero production/config/Mandate files were touched and zero existing tests were deleted or suffered net line loss.
@@ -59,7 +59,7 @@ Verify the implementation from a **clean, independent context** separate from th
    - Explicitly document **`What Was NOT Tested`** (missing credentials, external sandbox unavailable, manual-only visual checks, etc.).
    - Record the structured test-stage verdict in the Ticket ledger (so the main flow, `SessionStart` Hook, and board see failures even across compaction or session restarts):
      ```bash
-     python3 <plugin-root>/skills/manage-tickets/scripts/tickets.py verify <ticket-id> \
+     python3 <skills-root>/manage-tickets/scripts/tickets.py verify <ticket-id> \
        --stage test \
        --verdict pass|fail-rework \
        [--blocker "<test name / file:line — exact defect>"] \

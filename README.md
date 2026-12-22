@@ -50,7 +50,7 @@
 | `skills/commit-code-changes/` | 原子化本地 Git 提交，将新产生的 Ticket 事件文件与对应代码/文档放在同一个 commit。 |
 | `skills/board/` | 看板入口 skill：`/sdlc-tickets:board` 一条命令生成并打开看板，也说明实时 `serve` 与发布方式。 |
 | `codex/hooks.json.template` | Codex `SessionStart`（`startup\|resume\|compact`）与 `PreCompact` Hook 模板。 |
-| `scripts/install.sh` | 一键安装脚本，支持**单项目工作区安装**（推荐）与全局安装。 |
+| `scripts/install.sh` | 一键安装脚本，支持通过 `--codex` / `--agy` 区分目标运行时，并支持 `--project <path>` 与 `--global` 安装。 |
 
 ## 两层存储与 Worktree 连续性保证
 
@@ -66,32 +66,56 @@
 
 ## 安装方式
 
-### 1. 安装到指定项目（推荐，仅对该仓库生效）
-
-将插件安装到目标仓库的 `.agents/plugins/sdlc-tickets/`，Antigravity 只在该工作区加载，团队成员和新建 worktree 也能直接共用同一版本。安装目录同时包含 Claude Code 清单，但 Claude Code 不会自动发现 `.agents/plugins/`，各运行时的启用方式不同：
+`scripts/install.sh` 使用 `--codex` / `--agy` 指定安装目标（可同时传），使用 `--project <path>` 或 `--global` 指定作用范围：
 
 ```bash
 git clone https://github.com/unirain/sdlc-tickets.git
-./sdlc-tickets/scripts/install.sh --project /path/to/your-repo --with-codex-hooks
 ```
 
-- **Antigravity**：自动发现并启用 `.agents/plugins/sdlc-tickets/`（含 9 个 skill、独立角色定义、规则和 `SessionStart` Hook）。
-- **Codex**：加 `--with-codex-hooks` 会同步生成 `.codex/hooks.json` 指向已安装的插件脚本；首次在 Codex 打开该仓库时运行一次 `/hooks` 信任即可。
-- **Claude Code**：安装目录已带 `.claude-plugin/` 与 `hooks/hooks.json`，但不会自动生效。个人可临时加载 `claude --plugin-dir .agents/plugins/sdlc-tickets`；团队请用第 3 节的「Claude Code 市场安装」，把 `enabledPlugins` 写进项目 `.claude/settings.json`，避免依赖本机绝对路径。
+### 1. Codex（`--codex`）
 
-### 2. 全局安装（可选，仅 Antigravity）
-
-如果希望本机所有项目统一启用：
+Codex 自动从 `.agents/skills/`（项目级）或 `~/.agents/skills/`（全局）发现 skill，并从 `.codex/hooks.json` / `~/.codex/hooks.json` 加载生命周期 Hook：
 
 ```bash
-./sdlc-tickets/scripts/install.sh --global
+# 安装到指定项目（推荐）：9 个 skill 写入 <repo>/.agents/skills/，并合并 <repo>/.codex/hooks.json
+./sdlc-tickets/scripts/install.sh --codex --project /path/to/your-repo
+
+# 全局安装：9 个 skill 写入 ~/.agents/skills/，并合并 ~/.codex/hooks.json（保留已有其他 skill 与 Hook）
+./sdlc-tickets/scripts/install.sh --codex --global
+
+# 如仅需安装 skill、不写入 hooks.json，可附加 --no-hooks
+./sdlc-tickets/scripts/install.sh --codex --project /path/to/your-repo --no-hooks
 ```
 
-安装到 `~/.gemini/config/plugins/sdlc-tickets/`。
+- 更新 `.codex/hooks.json` 时会**安全合并**，保留其他工具已有的 Hook 配置，重复安装幂等更新；首次在 Codex 打开仓库时运行一次 `/hooks` 信任即可。
+
+### 2. Antigravity（`--agy`）
+
+Antigravity 自动发现并启用工作区 `.agents/plugins/` 或全局 `~/.gemini/config/plugins/` 下的插件包（含 9 个 skill、独立角色定义、规则和 `SessionStart` Hook）：
+
+```bash
+# 安装到指定项目：<repo>/.agents/plugins/sdlc-tickets/
+./sdlc-tickets/scripts/install.sh --agy --project /path/to/your-repo
+
+# 全局安装：~/.gemini/config/plugins/sdlc-tickets/
+./sdlc-tickets/scripts/install.sh --agy --global
+```
+
+#### 同时安装到 Codex 与 Antigravity
+
+两个目标参数可以组合使用：
+
+```bash
+# 项目级双端安装：插件写入 .agents/plugins/sdlc-tickets/，.agents/skills/* 创建相对软链接避免重复文件，并合并 .codex/hooks.json
+./sdlc-tickets/scripts/install.sh --agy --codex --project /path/to/your-repo
+
+# 全局双端安装：分别安装到 ~/.gemini/config/plugins/sdlc-tickets/ 与 ~/.agents/skills/（并合并 ~/.codex/hooks.json）
+./sdlc-tickets/scripts/install.sh --agy --codex --global
+```
 
 ### 3. Claude Code
 
-仓库根目录已包含 Claude Code 原生清单（`.claude-plugin/`、`agents/` 与 `hooks/hooks.json`），安装后自动注册 9 个 skill、3 个独立只读/测试子 Agent 与 2 个 Hook。注意第 1 节的 `install.sh --project` 只是把清单复制到 `.agents/plugins/`，并不注册 Claude Code 插件——Claude Code 只从市场、`--plugin-dir` 或 `~/.claude/skills` 加载。
+仓库根目录已包含 Claude Code 原生清单（`.claude-plugin/`、`agents/` 与 `hooks/hooks.json`），安装后自动注册 9 个 skill、3 个独立只读/测试子 Agent 与 2 个 Hook。注意 `install.sh --agy` / `--codex` 不会注册 Claude Code 插件——Claude Code 只从市场、`--plugin-dir`（如 `claude --plugin-dir .agents/plugins/sdlc-tickets`）或 `~/.claude/skills` 加载。
 
 #### 安装
 
@@ -168,8 +192,16 @@ $TICKETS serve --port 8765  # 实时看板 http://127.0.0.1:8765/
 所有命令仅依赖系统 `python3`（无需安装额外依赖），可在目标仓库任意 worktree 下直接运行：
 
 ```bash
-TICKETS="python3 .agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py"
-# Claude Code 下脚本位于插件缓存目录，用 `SessionStart` 注入内容里的绝对路径即可
+# 按安装方式设置脚本路径（或直接使用 SessionStart Hook 输出的路径）：
+# Codex 项目安装：
+TICKETS="python3 .agents/skills/manage-tickets/scripts/tickets.py"
+# Codex 全局安装：
+# TICKETS="python3 ~/.agents/skills/manage-tickets/scripts/tickets.py"
+# Antigravity 项目安装：
+# TICKETS="python3 .agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py"
+# Antigravity 全局安装：
+# TICKETS="python3 ~/.gemini/config/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py"
+# Claude Code：使用 SessionStart 注入内容里的插件缓存绝对路径即可
 
 # 查看 Ticket
 $TICKETS list                     # 查看所有开放中的 Ticket
@@ -192,13 +224,14 @@ $TICKETS followup <id> --open "修复边界问题"
 $TICKETS integrate <id> --branch <feat-branch>
 $TICKETS doctor --before-cleanup /path/to/worktree
 
-# 确定性实现前检与角色写边界校验（由 implementation-check / independent-test 调用）
-python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/check_implementation.py <id>
-python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/check_implementation.py <id> --enforce-role independent-tester --since <pre-test-sha>
-python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/check_implementation.py <id> --enforce-role implementation-checker --expect-fingerprint <fp>
+# 确定性实现前检与角色写边界校验（由 implementation-check / independent-test 调用，按安装路径替换 SKILLS_ROOT）
+SKILLS_ROOT=".agents/skills"  # 或 .agents/plugins/sdlc-tickets/skills
+python3 "$SKILLS_ROOT/implementation-check/scripts/check_implementation.py" <id>
+python3 "$SKILLS_ROOT/implementation-check/scripts/check_implementation.py" <id> --enforce-role independent-tester --since <pre-test-sha>
+python3 "$SKILLS_ROOT/implementation-check/scripts/check_implementation.py" <id> --enforce-role implementation-checker --expect-fingerprint <fp>
 
 # 可选 PreToolUse 实时写边界护栏（可在项目 .claude/settings.json / .codex/hooks.json 中按需挂载）
-python3 .agents/plugins/sdlc-tickets/skills/implementation-check/scripts/pretool_guard.py --role builder|independent-tester|implementation-checker|readiness-evaluator
+python3 "$SKILLS_ROOT/implementation-check/scripts/pretool_guard.py" --role builder|independent-tester|implementation-checker|readiness-evaluator
 
 # 研发看板
 $TICKETS board                    # 生成自包含静态 HTML（默认 .codex/tickets/board/index.html）

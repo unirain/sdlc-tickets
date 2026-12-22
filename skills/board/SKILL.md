@@ -13,10 +13,10 @@ Render the R&D kanban board and open it for the user.
 python3 "${CLAUDE_PLUGIN_ROOT}/skills/manage-tickets/scripts/tickets.py" board --open
 ```
 
-Outside Claude Code the plugin lives elsewhere; use the script path printed by the `SessionStart` Hook:
+Outside Claude Code the skill lives elsewhere; prefer the exact script path printed by the `SessionStart` Hook (typically `.agents/skills/manage-tickets/scripts/tickets.py` or `~/.agents/skills/manage-tickets/scripts/tickets.py` for Codex, and `.agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py` or `~/.gemini/config/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py` for Antigravity):
 
 ```bash
-python3 .agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py board --open
+python3 .agents/skills/manage-tickets/scripts/tickets.py board --open
 ```
 
 The command writes a self-contained HTML file (default `.codex/tickets/board/index.html`) and opens it in the default viewer. The JSON result carries `output`, `tickets`, and `opened`; when `opened` is `false` (headless host or no viewer available), report the `output` path instead of retrying.

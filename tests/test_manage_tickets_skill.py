@@ -432,10 +432,22 @@ def test_master_branch_auto_detection(tmp_path: Path) -> None:
     assert state["not_on_main"] == 0
 
 
-def test_plugin_bundle_and_project_installer(repo: Path) -> None:
-    manifest = json.loads(PLUGIN_MANIFEST.read_text(encoding="utf-8"))
-    assert manifest["name"] == "sdlc-tickets"
-    for skill in (
+def _run_installer(*args: str, home: Path | None = None) -> subprocess.CompletedProcess[str]:
+    run_env = env()
+    if home is not None:
+        run_env["HOME"] = str(home)
+    return subprocess.run(
+        ["bash", str(INSTALL_SCRIPT), *args],
+        cwd=ROOT,
+        env=run_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None:
+    expected_skills = (
         "manage-tickets",
         "intent-readiness",
         "spec-readiness",
@@ -445,7 +457,10 @@ def test_plugin_bundle_and_project_installer(repo: Path) -> None:
         "implementation-check",
         "commit-code-changes",
         "board",
-    ):
+    )
+    manifest = json.loads(PLUGIN_MANIFEST.read_text(encoding="utf-8"))
+    assert manifest["name"] == "sdlc-tickets"
+    for skill in expected_skills:
         assert (ROOT / "skills" / skill / "SKILL.md").is_file()
     for agent_file in (
         "readiness-evaluator.md",
@@ -460,15 +475,9 @@ def test_plugin_bundle_and_project_installer(repo: Path) -> None:
     assert len(handlers) == 1
     assert handlers[0]["command"].endswith(" hook --runtime antigravity")
 
-    installed = subprocess.run(
-        ["bash", str(INSTALL_SCRIPT), "--project", str(repo), "--with-codex-hooks"],
-        cwd=ROOT,
-        env=env(),
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert installed.returncode == 0, installed.stderr + installed.stdout
+    # 1. --agy --project installs only the Antigravity workspace plugin bundle.
+    agy_only = _run_installer("--agy", "--project", str(repo))
+    assert agy_only.returncode == 0, agy_only.stderr + agy_only.stdout
     plugin_dir = repo / ".agents/plugins/sdlc-tickets"
     assert (plugin_dir / "plugin.json").is_file()
     assert (plugin_dir / "hooks.json").is_file()
@@ -478,12 +487,203 @@ def test_plugin_bundle_and_project_installer(repo: Path) -> None:
     assert (plugin_dir / "skills/implementation-check/scripts/check_implementation.py").is_file()
     assert (plugin_dir / "skills/implementation-check/scripts/pretool_guard.py").is_file()
     assert (plugin_dir / "agents/implementation-checker.md").is_file()
+    assert not (repo / ".agents/skills").exists()
+    assert not (repo / ".codex/hooks.json").exists()
 
-    codex_hooks = json.loads((repo / ".codex/hooks.json").read_text(encoding="utf-8"))
-    for hook_name in ("PreCompact", "SessionStart"):
-        command = codex_hooks["hooks"][hook_name][0]["hooks"][0]["command"]
-        assert ".agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py" in command
+    # 2. --codex --project installs real skill copies into .agents/skills/ and safely merges .codex/hooks.json.
+    codex_repo = tmp_path / "codex-repo"
+    codex_repo.mkdir()
+    git(codex_repo, "init", "-q", "-b", "main")
+    (codex_repo / "README.md").write_text("codex demo\n", encoding="utf-8")
+    commit_all(codex_repo, "init")
+
+    unrelated_skill = codex_repo / ".agents/skills/custom-other/SKILL.md"
+    unrelated_skill.parent.mkdir(parents=True)
+    unrelated_skill.write_text("---\nname: custom-other\ndescription: keep me\n---\n", encoding="utf-8")
+    (codex_repo / ".codex").mkdir()
+    (codex_repo / ".codex/hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "SessionStart": [{"hooks": [{"type": "command", "command": "echo other-tool"}]}],
+                    "PreToolUse": [{"hooks": [{"type": "command", "command": "echo guard"}]}],
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    codex_only = _run_installer("--codex", "--project", str(codex_repo))
+    assert codex_only.returncode == 0, codex_only.stderr + codex_only.stdout
+    assert not (codex_repo / ".agents/plugins").exists()
+    assert unrelated_skill.is_file()
+    for skill in expected_skills:
+        skill_path = codex_repo / ".agents/skills" / skill
+        assert skill_path.is_dir() and not skill_path.is_symlink()
+        assert (skill_path / "SKILL.md").is_file()
+
+    # Re-running is idempotent and preserves third-party hooks.
+    codex_rerun = _run_installer("--codex", "--project", str(codex_repo))
+    assert codex_rerun.returncode == 0, codex_rerun.stderr + codex_rerun.stdout
+    codex_hooks = json.loads((codex_repo / ".codex/hooks.json").read_text(encoding="utf-8"))
+    assert codex_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "echo guard"
+    session_entries = codex_hooks["hooks"]["SessionStart"]
+    assert len(session_entries) == 2
+    assert session_entries[0]["hooks"][0]["command"] == "echo other-tool"
+    for hook_name, idx in (("PreCompact", 0), ("SessionStart", 1)):
+        command = codex_hooks["hooks"][hook_name][idx]["hooks"][0]["command"]
+        assert ".agents/skills/manage-tickets/scripts/tickets.py" in command
         assert command.endswith(" hook")
+
+    # Generated Codex hook command executes end-to-end and hints the .agents/skills script path.
+    session_cmd = codex_hooks["hooks"]["SessionStart"][1]["hooks"][0]["command"]
+    hook_run = subprocess.run(
+        ["sh", "-c", session_cmd],
+        cwd=codex_repo,
+        input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "cx-1"}),
+        env=env(),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert hook_run.returncode == 0, hook_run.stderr + hook_run.stdout
+    hook_ctx = json.loads(hook_run.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert ".agents/skills/manage-tickets/scripts/tickets.py" in hook_ctx
+
+    # 3. --codex --project --no-hooks skips .codex/hooks.json.
+    no_hooks_repo = tmp_path / "no-hooks-repo"
+    no_hooks_repo.mkdir()
+    no_hooks = _run_installer("--codex", "--project", str(no_hooks_repo), "--no-hooks")
+    assert no_hooks.returncode == 0, no_hooks.stderr + no_hooks.stdout
+    assert (no_hooks_repo / ".agents/skills/manage-tickets/scripts/tickets.py").is_file()
+    assert not (no_hooks_repo / ".codex/hooks.json").exists()
+
+    # 4. --agy --codex --project installs plugin and symlinks .agents/skills/* without duplicating files.
+    both_repo = tmp_path / "both-repo"
+    both_repo.mkdir()
+    both = _run_installer("--agy", "--codex", "--project", str(both_repo))
+    assert both.returncode == 0, both.stderr + both.stdout
+    assert (both_repo / ".agents/plugins/sdlc-tickets/plugin.json").is_file()
+    for skill in expected_skills:
+        link = both_repo / ".agents/skills" / skill
+        assert link.is_symlink()
+        assert os.readlink(link) == f"../plugins/sdlc-tickets/skills/{skill}"
+        assert (link / "SKILL.md").is_file()
+    both_hooks = json.loads((both_repo / ".codex/hooks.json").read_text(encoding="utf-8"))
+    for hook_name in ("PreCompact", "SessionStart"):
+        command = both_hooks["hooks"][hook_name][0]["hooks"][0]["command"]
+        assert ".agents/skills/manage-tickets/scripts/tickets.py" in command
+        assert command.endswith(" hook")
+
+
+def test_installer_global_modes_and_validation(repo: Path, tmp_path: Path) -> None:
+    # 1. --agy --global installs only into $HOME/.gemini/config/plugins/sdlc-tickets.
+    home_agy = tmp_path / "home-agy"
+    home_agy.mkdir()
+    res_agy = _run_installer("--agy", "--global", home=home_agy)
+    assert res_agy.returncode == 0, res_agy.stderr + res_agy.stdout
+    assert (home_agy / ".gemini/config/plugins/sdlc-tickets/plugin.json").is_file()
+    assert not (home_agy / ".agents/skills").exists()
+    assert not (home_agy / ".codex/hooks.json").exists()
+
+    # 2. --codex --global installs skills into $HOME/.agents/skills/ and merges $HOME/.codex/hooks.json.
+    home_codex = tmp_path / "home-codex"
+    (home_codex / ".agents/skills/existing-skill").mkdir(parents=True)
+    (home_codex / ".agents/skills/existing-skill/SKILL.md").write_text("---\nname: existing-skill\n---\n", encoding="utf-8")
+    (home_codex / ".codex").mkdir(parents=True)
+    (home_codex / ".codex/hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "SessionStart": [
+                        {"hooks": [{"type": "command", "command": "echo keep-orca"}]},
+                        {
+                            "matcher": "^(startup|resume|compact)$",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": 'python3 ".agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py" hook',
+                                }
+                            ],
+                        },
+                    ],
+                    "Stop": [{"hooks": [{"type": "command", "command": "echo keep-stop"}]}],
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    res_codex = _run_installer("--codex", "--global", home=home_codex)
+    assert res_codex.returncode == 0, res_codex.stderr + res_codex.stdout
+    assert not (home_codex / ".gemini/config/plugins/sdlc-tickets").exists()
+    assert (home_codex / ".agents/skills/existing-skill/SKILL.md").is_file()
+    assert (home_codex / ".agents/skills/manage-tickets/scripts/tickets.py").is_file()
+    assert not (home_codex / ".agents/skills/manage-tickets").is_symlink()
+
+    # Re-run stays idempotent and upgrades old plugin hook path to $HOME/.agents/skills/...
+    assert _run_installer("--codex", "--global", home=home_codex).returncode == 0
+    global_hooks = json.loads((home_codex / ".codex/hooks.json").read_text(encoding="utf-8"))
+    assert global_hooks["hooks"]["Stop"][0]["hooks"][0]["command"] == "echo keep-stop"
+    assert len(global_hooks["hooks"]["SessionStart"]) == 2
+    assert global_hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "echo keep-orca"
+    global_cmd = global_hooks["hooks"]["SessionStart"][1]["hooks"][0]["command"]
+    assert "$HOME/.agents/skills/manage-tickets/scripts/tickets.py" in global_cmd
+
+    # Execute the global hook inside a real Git repo and a plain non-Git directory.
+    run_env = {**env(), "HOME": str(home_codex)}
+    git_run = subprocess.run(
+        ["sh", "-c", global_cmd],
+        cwd=repo,
+        input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "g-1"}),
+        env=run_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert git_run.returncode == 0, git_run.stderr + git_run.stdout
+    assert str(home_codex / ".agents/skills/manage-tickets/scripts/tickets.py") in (
+        json.loads(git_run.stdout)["hookSpecificOutput"]["additionalContext"]
+    )
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    plain_run = subprocess.run(
+        ["sh", "-c", global_cmd],
+        cwd=plain,
+        input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "g-2"}),
+        env=run_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert plain_run.returncode == 0 and json.loads(plain_run.stdout) == {"continue": True}
+
+    # 3. --agy --codex --global installs both independently (non-symlink copies under ~/.agents/skills).
+    home_both = tmp_path / "home-both"
+    home_both.mkdir()
+    res_both = _run_installer("--agy", "--codex", "--global", home=home_both)
+    assert res_both.returncode == 0, res_both.stderr + res_both.stdout
+    assert (home_both / ".gemini/config/plugins/sdlc-tickets/plugin.json").is_file()
+    assert (home_both / ".agents/skills/manage-tickets/SKILL.md").is_file()
+    assert not (home_both / ".agents/skills/manage-tickets").is_symlink()
+    assert (home_both / ".codex/hooks.json").is_file()
+
+    # 4. Validation guards: missing target, missing scope, conflicting scopes, missing project arg, bad JSON.
+    assert _run_installer("--project", str(repo)).returncode == 2
+    assert _run_installer("--codex").returncode == 2
+    assert _run_installer("--codex", "--project", str(repo), "--global").returncode == 2
+    assert _run_installer("--codex", "--project").returncode == 2
+    assert _run_installer("--codex", "--project", str(tmp_path / "does-not-exist")).returncode == 2
+
+    broken_home = tmp_path / "home-broken"
+    (broken_home / ".codex").mkdir(parents=True)
+    bad_hooks = broken_home / ".codex/hooks.json"
+    bad_hooks.write_text("{not valid json", encoding="utf-8")
+    broken_res = _run_installer("--codex", "--global", home=broken_home)
+    assert broken_res.returncode != 0 and "not valid JSON" in broken_res.stderr
+    assert bad_hooks.read_text(encoding="utf-8") == "{not valid json"
 
 
 def test_claude_code_hook_contract(repo: Path) -> None:

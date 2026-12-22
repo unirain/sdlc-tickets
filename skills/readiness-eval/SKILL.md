@@ -26,10 +26,10 @@ Evaluate a readiness artifact (`intent.md`, `spec.md`, or `plan.md` + `plans/**/
    - `intent`: [intent-readiness rubric](../intent-readiness/references/readiness-rubric.md) + type guide (`project.md` / `feature.md` / `improvement.md` / `bug.md`)
    - `spec`: [spec-readiness rubric](../spec-readiness/references/readiness-rubric.md) + [spec-standard.md](../spec-readiness/references/spec-standard.md) + type guide (+ `architecture-decisions.md` / `ai-systems.md` when applicable)
    - `plan`: [plan-readiness rubric](../plan-readiness/references/readiness-rubric.md) + [planning-standard.md](../plan-readiness/references/planning-standard.md) + [testing-boundaries.md](../plan-readiness/references/testing-boundaries.md) + type guide
-3. **Run the deterministic structural script first.** Always execute (or re-run) the matching script yourself — never rely solely on a pasted summary:
-   - `intent`: `python3 <plugin-root>/skills/intent-readiness/scripts/evaluate_intent.py <intent.md> --type <type>`
-   - `spec`: `python3 <plugin-root>/skills/spec-readiness/scripts/evaluate_spec.py <spec.md> --type <type>`
-   - `plan`: `python3 <plugin-root>/skills/plan-readiness/scripts/evaluate_plan.py <planning-root> --type <type>`
+3. **Run the deterministic structural script first.** Always execute (or re-run) the matching script yourself — never rely solely on a pasted summary (`<skills-root>` is `.agents/skills` / `~/.agents/skills` in Codex, `.agents/plugins/sdlc-tickets/skills` in Antigravity, or `${CLAUDE_PLUGIN_ROOT}/skills` in Claude Code):
+   - `intent`: `python3 <skills-root>/intent-readiness/scripts/evaluate_intent.py <intent.md> --type <type>`
+   - `spec`: `python3 <skills-root>/spec-readiness/scripts/evaluate_spec.py <spec.md> --type <type>`
+   - `plan`: `python3 <skills-root>/plan-readiness/scripts/evaluate_plan.py <planning-root> --type <type>`
    Record the script's exact `artifact_sha256` (or `bundle_sha256` for plans) and any structural failures.
 4. **Verify claims against upstream docs and the real repository (read-only).**
    - Check upstream alignment: no silent scope creep, no broken non-goals/invariants, no unapproved architecture or contract overrides, and no missing traceability.

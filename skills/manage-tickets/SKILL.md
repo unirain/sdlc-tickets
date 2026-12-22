@@ -25,13 +25,19 @@ Phases: `Intent → Spec → Plan → Executing → Verifying → Done`, plus `P
 
 ## Command
 
-Run `scripts/tickets.py` bundled with this skill from any worktree of the target repository (uses only the Python standard library):
+Run `scripts/tickets.py` bundled with this skill from any worktree of the target repository (uses only the Python standard library). Prefer the exact script path printed by the `SessionStart` Hook; typical locations are:
 
 ```bash
+# Codex (project / global)
+python3 .agents/skills/manage-tickets/scripts/tickets.py <command> ...
+# or: python3 ~/.agents/skills/manage-tickets/scripts/tickets.py <command> ...
+
+# Antigravity (project / global)
 python3 .agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py <command> ...
+# or: python3 ~/.gemini/config/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py <command> ...
 ```
 
-If this plugin is installed in another location, use the script path shown by the `SessionStart` Hook. Pass `--session <id>` on session-scoped commands (`attach`, `detach`, `handoff`, `current`); the SessionStart Hook prints the id. Without it the script uses `TICKETS_SESSION_ID` / `CODEX_THREAD_ID` / `CODEX_SESSION_ID`, then a per-worktree key. Never edit or delete event or state files by hand.
+Pass `--session <id>` on session-scoped commands (`attach`, `detach`, `handoff`, `current`); the SessionStart Hook prints the id. Without it the script uses `TICKETS_SESSION_ID` / `CODEX_THREAD_ID` / `CODEX_SESSION_ID`, then a per-worktree key. Never edit or delete event or state files by hand.
 
 ## 1. Route the session first
 
@@ -81,7 +87,7 @@ Event files are new files under `docs/plans/<id>/ticket-events/`; **commit them 
 ## 4. Keep the session handoff current (local)
 
 ```bash
-python3 .agents/plugins/sdlc-tickets/skills/manage-tickets/scripts/tickets.py handoff --session <sid> \
+python3 <tickets.py> handoff --session <sid> \
   --summary "What is true now" --add-completed "Verified outcome" \
   --set-next-step "Highest-priority next action" --add-file path --add-verification "cmd → result"
 ```

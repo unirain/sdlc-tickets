@@ -31,10 +31,10 @@ Audit a completed implementation from a **clean, pure read-only context** separa
 
 ### Step 0: Deterministic pre-check (mandatory first step)
 
-Run the bundled script to gather objective repository and ledger facts:
+Run the bundled script to gather objective repository and ledger facts (`<skills-root>` is `.agents/skills` / `~/.agents/skills` in Codex, `.agents/plugins/sdlc-tickets/skills` in Antigravity, or `${CLAUDE_PLUGIN_ROOT}/skills` in Claude Code):
 
 ```bash
-python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.py <ticket-id> [--task TASK-NNN] [--mode full|task|fix]
+python3 <skills-root>/implementation-check/scripts/check_implementation.py <ticket-id> [--task TASK-NNN] [--mode full|task|fix]
 ```
 
 Inspect every deterministic flag in the JSON output:
@@ -92,7 +92,7 @@ Inspect the full `git diff` and modified files for:
 5. **Deterministically prove pure read-only execution** before recording the verdict:
 
 ```bash
-python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.py <ticket-id> \
+python3 <skills-root>/implementation-check/scripts/check_implementation.py <ticket-id> \
   --enforce-role implementation-checker --expect-fingerprint <step0-worktree-fingerprint>
 ```
 
@@ -100,7 +100,7 @@ python3 <plugin-root>/skills/implementation-check/scripts/check_implementation.p
 6. Record the structured verification event in the Ticket ledger (always include concrete `--blocker` / `--drift-item` / `--affected-task` flags on failure and pass `--sync-phase` so the Ticket phase and `SessionStart` Hook automatically reflect the feedback loop):
 
 ```bash
-python3 <plugin-root>/skills/manage-tickets/scripts/tickets.py verify <ticket-id> \
+python3 <skills-root>/manage-tickets/scripts/tickets.py verify <ticket-id> \
   --stage check \
   --verdict pass|pass-with-followups|fail-rework|fail-drift \
   --scope full|task|fix [--task TASK-NNN] \

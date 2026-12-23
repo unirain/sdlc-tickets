@@ -455,6 +455,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         "readiness-eval",
         "independent-test",
         "implementation-check",
+        "continuous-evals",
         "commit-code-changes",
         "board",
     )
@@ -464,6 +465,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         assert (ROOT / "skills" / skill / "SKILL.md").is_file()
     for agent_file in (
         "readiness-evaluator.md",
+        "lite-verifier.md",
         "independent-tester.md",
         "implementation-checker.md",
     ):
@@ -523,11 +525,13 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         assert skill_path.is_dir() and not skill_path.is_symlink()
         assert (skill_path / "SKILL.md").is_file()
 
-    # Re-running is idempotent and preserves third-party hooks.
+    # Re-running is idempotent and preserves third-party hooks while adding PreToolUse guard.
     codex_rerun = _run_installer("--codex", "--project", str(codex_repo))
     assert codex_rerun.returncode == 0, codex_rerun.stderr + codex_rerun.stdout
     codex_hooks = json.loads((codex_repo / ".codex/hooks.json").read_text(encoding="utf-8"))
+    assert len(codex_hooks["hooks"]["PreToolUse"]) == 2
     assert codex_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "echo guard"
+    assert "pretool_guard.py" in codex_hooks["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
     session_entries = codex_hooks["hooks"]["SessionStart"]
     assert len(session_entries) == 2
     assert session_entries[0]["hooks"][0]["command"] == "echo other-tool"
@@ -535,6 +539,14 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         command = codex_hooks["hooks"][hook_name][idx]["hooks"][0]["command"]
         assert ".agents/skills/manage-tickets/scripts/tickets.py" in command
         assert command.endswith(" hook")
+
+    # --no-guard removes sdlc-tickets PreToolUse while preserving third-party PreToolUse and SessionStart/PreCompact.
+    no_guard_res = _run_installer("--codex", "--project", str(codex_repo), "--no-guard")
+    assert no_guard_res.returncode == 0, no_guard_res.stderr + no_guard_res.stdout
+    ng_hooks = json.loads((codex_repo / ".codex/hooks.json").read_text(encoding="utf-8"))
+    assert len(ng_hooks["hooks"]["PreToolUse"]) == 1
+    assert ng_hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "echo guard"
+    assert len(ng_hooks["hooks"]["SessionStart"]) == 2
 
     # Generated Codex hook command executes end-to-end and hints the .agents/skills script path.
     session_cmd = codex_hooks["hooks"]["SessionStart"][1]["hooks"][0]["command"]
@@ -732,12 +744,15 @@ def test_claude_code_plugin_bundle() -> None:
     assert marketplace["plugins"][0]["source"] == "./"
 
     hooks = json.loads((ROOT / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
-    assert set(hooks) == {"SessionStart", "PreCompact"}
+    assert set(hooks) == {"SessionStart", "PreCompact", "PreToolUse"}
     assert hooks["SessionStart"][0]["matcher"] == "startup|resume|clear|compact|fork"
     for name in ("SessionStart", "PreCompact"):
         command = hooks[name][0]["hooks"][0]["command"]
         assert "${CLAUDE_PLUGIN_ROOT}" in command
         assert command.endswith("hook --runtime claude")
+    guard_cmd = hooks["PreToolUse"][0]["hooks"][0]["command"]
+    assert "${CLAUDE_PLUGIN_ROOT}" in guard_cmd
+    assert "pretool_guard.py" in guard_cmd
 
 
 def test_verifying_gate_staleness_and_fix_soft_warning(repo: Path, tmp_path: Path) -> None:
@@ -1022,3 +1037,84 @@ def test_verifying_feedback_loop_auto_rework_fuse_and_drift_escalation(repo: Pat
     commit_all(repo, "record final verification")
     ok(repo, "phase", "feat-loop", "Done")
     assert tickets(repo)["feat-loop"]["phase"] == "Done"
+
+
+def test_verification_tiers_test_lock_and_eval_case_links(repo: Path, tmp_path: Path) -> None:
+    # 1. Lite feature tier recorded via mandate and surfaced in Verifying guidance + board.
+    ok(repo, "new", "feat-lite", "--title", "Small config tweak")
+    ok(repo, "mandate", "feat-lite", "--task", "TASK-001", "--tier", "lite")
+    ok(repo, "task", "feat-lite", "TASK-001", "--status", "Done")
+    verifying = ok(repo, "phase", "feat-lite", "Verifying")
+    assert "tier=lite" in verifying["guidance"] and "lite-verifier" in verifying["guidance"]
+    ok(repo, "verify", "feat-lite", "--verdict", "pass", "--tier", "lite", "--note", "Lite verifier passed")
+    assert tickets(repo)["feat-lite"]["verification_tier"] == "lite"
+    assert ok(repo, "show", "feat-lite", "--json")["latest_verification"]["tier"] == "lite"
+    ok(repo, "phase", "feat-lite", "Done")
+
+    # 2. Strict feature tier surfaces Continuous Evals + human critical-path review guidance.
+    ok(repo, "new", "feat-strict", "--title", "Auth boundary change")
+    ok(repo, "mandate", "feat-strict", "--task", "TASK-001", "--tier", "strict")
+    strict_v = ok(repo, "phase", "feat-strict", "Verifying")
+    assert "tier=strict" in strict_v["guidance"] and "Continuous Evals" in strict_v["guidance"]
+
+    # 3. Fix ticket: automatic tracked-only test-lock, explicit lock/unlock, and soft eval reminder on Done.
+    (repo / "evals").mkdir()
+    ok(repo, "new", "fix-eval-demo", "--title", "Fix crash", "--kind", "fix")
+    fix_state = tickets(repo)["fix-eval-demo"]
+    assert fix_state["verification_tier"] == "lite"
+    assert fix_state["test_lock"]["effective_mode"] == "tracked-only"
+    assert fix_state["test_lock"]["active"] is True
+
+    # Explicit lock upgrades to strict and records repro test.
+    locked = ok(
+        repo,
+        "test-lock",
+        "fix-eval-demo",
+        "--lock",
+        "--repro-test",
+        "tests/test_repro.py",
+        "--reason",
+        "Red test committed",
+    )
+    assert locked["test_lock"]["effective_mode"] == "strict"
+    assert locked["test_lock"]["repro_tests"] == ["tests/test_repro.py"]
+
+    # Unlock without --reason is rejected; with --reason succeeds and is audited.
+    assert run(repo, "test-lock", "fix-eval-demo", "--unlock").returncode == 2
+    unlocked = ok(
+        repo,
+        "test-lock",
+        "fix-eval-demo",
+        "--unlock",
+        "--reason",
+        "Human approved updating expected error text",
+    )
+    assert unlocked["test_lock"]["effective_mode"] == "unlocked"
+    assert unlocked["test_lock"]["active"] is False
+
+    # Marking fix Done when evals/ exists without linked eval_case emits non-blocking soft warning.
+    done_warn = ok(repo, "phase", "fix-eval-demo", "Done")
+    assert any("scaffold-from-ticket" in w for w in done_warn.get("warnings", []))
+
+    # Linking --eval-case suppresses the eval warning and renders in board JSON.
+    ok(repo, "new", "fix-with-eval", "--title", "Fix with eval", "--kind", "fix")
+    ok(
+        repo,
+        "verify",
+        "fix-with-eval",
+        "--verdict",
+        "pass",
+        "--tier",
+        "lite",
+        "--eval-case",
+        "evals/fix-with-eval.json",
+        "--note",
+        "Verified with eval",
+    )
+    done_clean = ok(repo, "phase", "fix-with-eval", "Done")
+    assert not any("scaffold-from-ticket" in w for w in done_clean.get("warnings", []))
+    board_json = tmp_path / "tier-board.json"
+    ok(repo, "board", "--output", str(tmp_path / "tier-board.html"), "--json-output", str(board_json))
+    by_id = {t["id"]: t for t in json.loads(board_json.read_text(encoding="utf-8"))["tickets"]}
+    assert by_id["fix-with-eval"]["eval_cases"] == ["evals/fix-with-eval.json"]
+    assert by_id["feat-lite"]["verification_tier"] == "lite"

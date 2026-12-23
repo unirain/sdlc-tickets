@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "installer-idempotency-and-guard-merge",
+  "name": "install.sh installs all skills and merges PreToolUse hooks idempotently without losing third-party hooks",
+  "category": "workflow",
+  "added_at": "2026-12-23",
+  "isolation": "inplace",
+  "checks": [
+    {
+      "run": "python3 -c \"import json, pathlib, subprocess, tempfile; root=pathlib.Path('.').resolve(); td=pathlib.Path(tempfile.mkdtemp()); (td/'.codex').mkdir(); (td/'.codex/hooks.json').write_text(json.dumps({'hooks':{'PreToolUse':[{'hooks':[{'type':'command','command':'echo custom'}]}]}})); subprocess.run(['bash',str(root/'scripts/install.sh'),'--codex','--project',str(td)],cwd=root,check=True,capture_output=True); subprocess.run(['bash',str(root/'scripts/install.sh'),'--codex','--project',str(td)],cwd=root,check=True,capture_output=True); h=json.loads((td/'.codex/hooks.json').read_text())['hooks']; assert len(h['PreToolUse'])==2; assert h['PreToolUse'][0]['hooks'][0]['command']=='echo custom'; assert 'pretool_guard.py' in h['PreToolUse'][1]['hooks'][0]['command']; assert (td/'.agents/skills/continuous-evals/scripts/run_evals.py').is_file(); print('INSTALL_OK')\"",
+      "expect_exit": 0,
+      "contains": ["INSTALL_OK"]
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test-and-deterministic-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pytest
+        run: python -m pip install --upgrade pytest
+      - name: Run offline unit & integration tests
+        run: pytest tests/ -q
+      - name: Validate evals and readiness rubrics
+        run: |
+          python3 skills/continuous-evals/scripts/run_evals.py evals/ \
+            --validate-only \
+            --rubrics-glob 'skills/*/evals/cases.json'
+      - name: Run deterministic plugin evals
+        run: |
+          python3 skills/continuous-evals/scripts/run_evals.py evals/ \
+            --mode deterministic --min-pass-rate 1.0 --verbose

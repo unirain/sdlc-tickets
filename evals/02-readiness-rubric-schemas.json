@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "readiness-rubric-schemas",
+  "name": "All readiness skill behavioral rubrics pass strict schema validation",
+  "category": "skill-behavior",
+  "added_at": "2026-12-23",
+  "isolation": "inplace",
+  "checks": [
+    {
+      "json_check": {
+        "run": "python3 skills/continuous-evals/scripts/run_evals.py --validate-only --rubrics-glob 'skills/*/evals/cases.json' --json",
+        "path": "ok",
+        "equals": true
+      }
+    }
+  ]
+}

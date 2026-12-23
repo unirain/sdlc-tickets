@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "plugin-manifests-and-bundle",
+  "name": "Plugin manifests, hooks, 10 skills, and 4 independent agents stay valid and in sync",
+  "category": "guardrail",
+  "added_at": "2026-12-23",
+  "isolation": "inplace",
+  "checks": [
+    {
+      "run": "python3 -c \"import json, pathlib; r=pathlib.Path('.'); skills=['manage-tickets','intent-readiness','spec-readiness','plan-readiness','readiness-eval','independent-test','implementation-check','continuous-evals','commit-code-changes','board']; agents=['readiness-evaluator.md','independent-tester.md','implementation-checker.md','lite-verifier.md']; assert all((r/'skills'/s/'SKILL.md').is_file() for s in skills); assert all((r/'agents'/a).is_file() for a in agents); json.loads((r/'plugin.json').read_text()); json.loads((r/'.claude-plugin/plugin.json').read_text()); json.loads((r/'.claude-plugin/marketplace.json').read_text()); cc=json.loads((r/'hooks/hooks.json').read_text())['hooks']; assert {'SessionStart','PreCompact','PreToolUse'} <= set(cc); agy=json.loads((r/'hooks.json').read_text()); assert 'sdlc-tickets' in agy; print('BUNDLE_OK')\"",
+      "expect_exit": 0,
+      "contains": ["BUNDLE_OK"]
+    }
+  ]
+}

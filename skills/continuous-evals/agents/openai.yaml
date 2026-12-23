@@ -1,0 +1,11 @@
+interface:
+  display_name: "Continuous Evals"
+  short_description: "Run CI eval gates for agent configs and turn incidents into permanent evals"
+  default_prompt: "Use $continuous-evals to bootstrap evals/, run deterministic or agent-in-the-loop regression evals with pass-rate gating, or scaffold a permanent eval case from a resolved fix ticket."
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

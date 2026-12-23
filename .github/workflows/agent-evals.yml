@@ -1,0 +1,53 @@
+name: Agent Continuous Evals
+
+on:
+  pull_request:
+    paths:
+      - 'rules/**'
+      - 'skills/**'
+      - 'agents/**'
+      - 'hooks/**'
+      - 'hooks.json'
+      - 'codex/**'
+      - 'evals/**'
+      - 'plugin.json'
+      - '.claude-plugin/**'
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  agent-evals:
+    runs-on: ubuntu-latest
+    env:
+      HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate evals and readiness rubrics
+        run: |
+          python3 skills/continuous-evals/scripts/run_evals.py evals/ \
+            --validate-only \
+            --rubrics-glob 'skills/*/evals/cases.json'
+      - name: Run deterministic eval gate
+        run: |
+          python3 skills/continuous-evals/scripts/run_evals.py evals/ \
+            --mode deterministic --min-pass-rate 1.0 --record --record-dir .eval-results --verbose
+      - name: Run full agent evals (when ANTHROPIC_API_KEY is configured)
+        if: env.HAS_ANTHROPIC_KEY == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENT_CLI: 'claude -p'
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          python3 skills/continuous-evals/scripts/run_evals.py evals/ \
+            --mode full --min-pass-rate 0.9 --record --record-dir .eval-results --verbose
+      - name: Upload eval telemetry
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: .eval-results/results.jsonl
+          if-no-files-found: ignore

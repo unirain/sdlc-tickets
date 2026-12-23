@@ -1,0 +1,46 @@
+# Copy to .github/workflows/agent-evals.yml in your repository and customize paths/CLI.
+name: Agent Continuous Evals
+
+on:
+  pull_request:
+    paths:
+      - 'CLAUDE.md'
+      - 'AGENTS.md'
+      - '.claude/**'
+      - '.agents/**'
+      - 'skills/**'
+      - 'agents/**'
+      - 'rules/**'
+      - 'hooks/**'
+      - 'evals/**'
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    env:
+      HAS_ANTHROPIC_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate eval schemas
+        run: |
+          python3 .agents/skills/continuous-evals/scripts/run_evals.py evals/ --validate-only
+      - name: Run deterministic evals
+        run: |
+          python3 .agents/skills/continuous-evals/scripts/run_evals.py evals/ \
+            --mode deterministic --min-pass-rate 1.0 --verbose
+      - name: Run full agent evals (when API key & CLI are configured)
+        if: env.HAS_ANTHROPIC_KEY == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENT_CLI: 'claude -p'
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          python3 .agents/skills/continuous-evals/scripts/run_evals.py evals/ \
+            --mode full --min-pass-rate 0.9 --record --record-dir evals/results \
+            --fail-on-regression evals/results/results.jsonl

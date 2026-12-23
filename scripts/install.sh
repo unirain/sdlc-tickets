@@ -9,8 +9,8 @@ usage() {
 Install sdlc-tickets for Codex and/or Antigravity, per project or globally.
 
 Usage:
-  scripts/install.sh (--codex | --agy) [--codex] [--agy] --project <repo-path> [--no-hooks]
-  scripts/install.sh (--codex | --agy) [--codex] [--agy] --global [--no-hooks]
+  scripts/install.sh (--codex | --agy) [--codex] [--agy] --project <repo-path> [--no-hooks] [--no-guard]
+  scripts/install.sh (--codex | --agy) [--codex] [--agy] --global [--no-hooks] [--no-guard]
 
 Targets (choose at least one):
   --codex              Install for Codex:
@@ -26,6 +26,7 @@ Scope (choose one):
 
 Options:
   --no-hooks           With --codex, install skills only without updating hooks.json.
+  --no-guard           With --codex, install SessionStart/PreCompact hooks without PreToolUse write guard.
   -h, --help           Show this message.
 
 Notes:
@@ -42,6 +43,7 @@ INSTALL_AGY=0
 PROJECT_DIR=""
 GLOBAL=0
 NO_HOOKS=0
+NO_GUARD=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -68,6 +70,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-hooks)
       NO_HOOKS=1
+      shift
+      ;;
+    --no-guard)
+      NO_GUARD=1
       shift
       ;;
     -h|--help)
@@ -144,8 +150,10 @@ install_codex_skills() {
 merge_codex_hooks() {
   local hooks_file="$1"
   local script_expr="$2"
+  local guard_expr="$3"
+  local include_guard="$4"
   mkdir -p "$(dirname "$hooks_file")"
-  python3 - "$SOURCE_DIR/codex/hooks.json.template" "$hooks_file" "$script_expr" <<'PY'
+  python3 - "$SOURCE_DIR/codex/hooks.json.template" "$hooks_file" "$script_expr" "$guard_expr" "$include_guard" <<'PY'
 import json
 import os
 import sys
@@ -154,16 +162,27 @@ from pathlib import Path
 template_path = Path(sys.argv[1])
 hooks_path = Path(sys.argv[2])
 script_expr = sys.argv[3]
+guard_expr = sys.argv[4]
+include_guard = sys.argv[5] == "1"
 
-rendered_text = template_path.read_text(encoding="utf-8").replace("__TICKETS_SCRIPT__", script_expr)
+rendered_text = (
+    template_path.read_text(encoding="utf-8")
+    .replace("__TICKETS_SCRIPT__", script_expr)
+    .replace("__GUARD_SCRIPT__", guard_expr)
+)
 rendered = json.loads(rendered_text)
+if not include_guard and isinstance(rendered.get("hooks"), dict):
+    rendered["hooks"].pop("PreToolUse", None)
 
 
 def is_sdlc_tickets_hook(hook_obj: object) -> bool:
     return (
         isinstance(hook_obj, dict)
         and isinstance(hook_obj.get("command"), str)
-        and "manage-tickets/scripts/tickets.py" in hook_obj["command"]
+        and (
+            "manage-tickets/scripts/tickets.py" in hook_obj["command"]
+            or "implementation-check/scripts/pretool_guard.py" in hook_obj["command"]
+        )
     )
 
 
@@ -184,7 +203,11 @@ if hooks_path.exists():
         sys.stderr.write(f"error: 'hooks' in {hooks_path} must be a JSON object\n")
         sys.exit(1)
 
-    for event_name, template_entries in rendered.get("hooks", {}).items():
+    events_to_clean = set(rendered.get("hooks", {}).keys()) | {"PreToolUse"}
+    for event_name in sorted(events_to_clean):
+        template_entries = rendered.get("hooks", {}).get(event_name, [])
+        if event_name not in hooks_map and not template_entries:
+            continue
         current_entries = hooks_map.get(event_name, [])
         if not isinstance(current_entries, list):
             sys.stderr.write(f"error: hooks.{event_name} in {hooks_path} must be a JSON list\n")
@@ -201,7 +224,10 @@ if hooks_path.exists():
             else:
                 filtered.append(entry)
         filtered.extend(template_entries)
-        hooks_map[event_name] = filtered
+        if filtered:
+            hooks_map[event_name] = filtered
+        else:
+            hooks_map.pop(event_name, None)
     output = existing
 else:
     output = rendered
@@ -224,7 +250,9 @@ if [[ "$GLOBAL" -eq 1 ]]; then
     echo "Installed global Codex skills: $CODEX_SKILLS"
     if [[ "$NO_HOOKS" -eq 0 ]]; then
       SCRIPT_EXPR='$HOME/.agents/skills/manage-tickets/scripts/tickets.py'
-      merge_codex_hooks "$HOME/.codex/hooks.json" "$SCRIPT_EXPR"
+      GUARD_EXPR='$HOME/.agents/skills/implementation-check/scripts/pretool_guard.py'
+      INCLUDE_GUARD=$((1 - NO_GUARD))
+      merge_codex_hooks "$HOME/.codex/hooks.json" "$SCRIPT_EXPR" "$GUARD_EXPR" "$INCLUDE_GUARD"
       echo "Updated global Codex hooks: $HOME/.codex/hooks.json"
     fi
   fi
@@ -250,7 +278,9 @@ if [[ "$INSTALL_CODEX" -eq 1 ]]; then
   fi
   if [[ "$NO_HOOKS" -eq 0 ]]; then
     SCRIPT_EXPR='$(git rev-parse --show-toplevel)/.agents/skills/manage-tickets/scripts/tickets.py'
-    merge_codex_hooks "$PROJECT_ABS/.codex/hooks.json" "$SCRIPT_EXPR"
+    GUARD_EXPR='$(git rev-parse --show-toplevel)/.agents/skills/implementation-check/scripts/pretool_guard.py'
+    INCLUDE_GUARD=$((1 - NO_GUARD))
+    merge_codex_hooks "$PROJECT_ABS/.codex/hooks.json" "$SCRIPT_EXPR" "$GUARD_EXPR" "$INCLUDE_GUARD"
     echo "Updated project Codex hooks: $PROJECT_ABS/.codex/hooks.json"
   fi
 fi

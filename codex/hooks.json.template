@@ -1,5 +1,5 @@
 {
-  "description": "Route sessions to durable Tickets and preserve the bound assignment across context compaction.",
+  "description": "Route sessions to durable Tickets, enforce SDLC write/test-lock boundaries, and preserve the bound assignment across context compaction.",
   "hooks": {
     "PreCompact": [
       {
@@ -24,6 +24,19 @@
             "timeout": 15,
             "statusMessage": "Loading ticket context",
             "additionalContextLimit": 5000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(Edit|Write|MultiEdit|NotebookEdit|edit_file|write_file|Bash|run_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"__GUARD_SCRIPT__\"",
+            "timeout": 10,
+            "statusMessage": "Checking SDLC write boundaries"
           }
         ]
       }

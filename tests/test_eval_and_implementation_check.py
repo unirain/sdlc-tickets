@@ -643,3 +643,249 @@ def test_pretool_guard_enforces_role_and_mandate_boundaries(repo: Path) -> None:
             ).returncode
             == 2
         )
+
+
+def test_pretool_guard_fix_rework_test_lock_and_role_autodetect(repo: Path) -> None:
+    # 1. Fix ticket: Red phase allows brand-new untracked repro test & git add, but blocks editing committed tests.
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "new",
+        "fix-lock",
+        "--kind",
+        "fix",
+        "--title",
+        "Fix bug",
+        "--attach",
+        "--session",
+        "fs-1",
+    )
+    # Existing tracked test in HEAD is blocked for Edit AND destructive Bash.
+    edit_existing = run_guard(
+        repo,
+        {"tool_name": "Edit", "session_id": "fs-1", "tool_input": {"file_path": "tests/test_app.py"}},
+        "--role",
+        "builder",
+    )
+    assert edit_existing.returncode == 2 and "test-lock" in edit_existing.stderr
+    rm_existing = run_guard(
+        repo,
+        {"tool_name": "Bash", "session_id": "fs-1", "tool_input": {"command": "rm tests/test_app.py"}},
+        "--role",
+        "builder",
+    )
+    assert rm_existing.returncode == 2 and "test-lock" in rm_existing.stderr
+
+    # Brand-new untracked repro test IS allowed during Red phase, and git add/commit + pytest are allowed.
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Write", "session_id": "fs-1", "tool_input": {"file_path": "tests/test_repro.py"}},
+            "--role",
+            "builder",
+        ).returncode
+        == 0
+    )
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Bash", "session_id": "fs-1", "tool_input": {"command": "git add tests/test_repro.py"}},
+            "--role",
+            "builder",
+        ).returncode
+        == 0
+    )
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Bash", "session_id": "fs-1", "tool_input": {"command": "pytest tests/test_repro.py -q"}},
+            "--role",
+            "builder",
+        ).returncode
+        == 0
+    )
+
+    # Once repro test is committed into HEAD, it is automatically locked for Green phase!
+    (repo / "tests/test_repro.py").write_text("def test_repro():\n    assert False\n", encoding="utf-8")
+    commit_all(repo, "add failing repro test")
+    edit_committed_repro = run_guard(
+        repo,
+        {"tool_name": "Edit", "session_id": "fs-1", "tool_input": {"file_path": "tests/test_repro.py"}},
+        "--role",
+        "builder",
+    )
+    assert edit_committed_repro.returncode == 2 and "test-lock" in edit_committed_repro.stderr
+
+    # Editing production code IS allowed during Green phase.
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Edit", "session_id": "fs-1", "tool_input": {"file_path": "src/app.py"}},
+            "--role",
+            "builder",
+        ).returncode
+        == 0
+    )
+
+    # Explicit human unlock lifts test-lock with audit trail.
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "test-lock",
+        "fix-lock",
+        "--unlock",
+        "--reason",
+        "Human approved fixing typo in test_repro.py",
+    )
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Edit", "session_id": "fs-1", "tool_input": {"file_path": "tests/test_repro.py"}},
+            "--role",
+            "builder",
+        ).returncode
+        == 0
+    )
+
+    # 2. Feature ticket fail-rework from independent-test (stage=test) strictly locks ALL test edits.
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "new",
+        "feat-rework-lock",
+        "--title",
+        "Feature rework",
+        "--attach",
+        "--session",
+        "rs-1",
+    )
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "phase", "feat-rework-lock", "Verifying")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "verify",
+        "feat-rework-lock",
+        "--stage",
+        "test",
+        "--verdict",
+        "fail-rework",
+        "--blocker",
+        "tests/test_app.py:2 fails",
+        "--sync-phase",
+    )
+    assert (
+        run_guard(
+            repo,
+            {"tool_name": "Write", "session_id": "rs-1", "tool_input": {"file_path": "tests/test_brand_new.py"}},
+            "--role",
+            "builder",
+        ).returncode
+        == 2
+    )
+
+    # 3. Auto-detect subagent roles from hook event agent_type (no --role or env var needed).
+    lv_block = run_guard(
+        repo,
+        {"tool_name": "Edit", "agent_type": "sdlc-tickets:lite-verifier", "session_id": "rs-1", "tool_input": {"file_path": "src/app.py"}},
+    )
+    assert lv_block.returncode == 2 and "lite-verifier" in lv_block.stderr
+    it_bash_block = run_guard(
+        repo,
+        {"tool_name": "Bash", "agent_type": "sdlc-tickets:independent-tester", "session_id": "rs-1", "tool_input": {"command": "sed -i 's/a/b/' src/app.py"}},
+    )
+    assert it_bash_block.returncode == 2 and "independent-tester" in it_bash_block.stderr
+
+
+def test_ui_verification_and_lite_tier_auto_escalation(repo: Path) -> None:
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "new", "lite-feat", "--title", "Lite feature")
+    plan_dir = repo / "docs/plans/lite-feat"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    (plan_dir / "spec.md").write_text("# Spec\n- `FR-001`: Update UI.\n", encoding="utf-8")
+    (plan_dir / "plan.md").write_text(
+        "# Feature Execution Plan: Lite\n\n"
+        "ID: FEAT-001\nType: Feature\nStatus: Approved\nVersion: 1.0\n"
+        "Specification: docs/plans/lite-feat/spec.md\nSpecification version: 1.0\n"
+        "Base revision: HEAD\nVerification tier: lite\nVerification tier rationale: Single module tweak.\n",
+        encoding="utf-8",
+    )
+    commit_all(repo, "approve lite plan")
+    base_sha = git(repo, "rev-parse", "HEAD")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "mandate",
+        "lite-feat",
+        "--doc",
+        "docs/plans/lite-feat/spec.md",
+        "--doc",
+        "docs/plans/lite-feat/plan.md",
+        "--task",
+        "TASK-001",
+        "--base",
+        base_sha,
+    )
+    commit_all(repo, "mandate")
+
+    # 1. Small single-module UI change stays tier=lite and flags needs_visual_check until screenshot exists.
+    (repo / "src/view.html").write_text("<div>Hello</div>\n", encoding="utf-8")
+    commit_all(repo, "add view.html")
+    chk1 = json.loads(run_py(CHECK_IMPL, repo, "lite-feat", "--project-root", str(repo)).stdout)
+    assert chk1["verification_tier"]["declared"] == "lite"
+    assert chk1["verification_tier"]["effective"] == "lite"
+    assert chk1["verification_tier"]["escalation_required"] is False
+    assert chk1["ui_verification"]["ui_files_changed"] == ["src/view.html"]
+    assert chk1["ui_verification"]["needs_visual_check"] is True
+
+    # Adding local screenshot evidence clears needs_visual_check and preserves read-only fingerprint for lite-verifier!
+    fp = chk1["git"]["worktree_fingerprint"]
+    ss_dir = repo / ".codex/tickets/reviews/screenshots"
+    ss_dir.mkdir(parents=True, exist_ok=True)
+    (ss_dir / "lite-feat-desktop.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    chk2_res = run_py(
+        CHECK_IMPL,
+        repo,
+        "lite-feat",
+        "--project-root",
+        str(repo),
+        "--enforce-role",
+        "lite-verifier",
+        "--expect-fingerprint",
+        fp,
+    )
+    assert chk2_res.returncode == 0, chk2_res.stdout + chk2_res.stderr
+    chk2 = json.loads(chk2_res.stdout)
+    assert chk2["ui_verification"]["needs_visual_check"] is False
+    assert len(chk2["ui_verification"]["visual_evidence_files"]) == 1
+
+    # 2. Touching > 5 non-test files OR a sensitive path (auth/) triggers deterministic auto-escalation to standard!
+    (repo / "auth").mkdir()
+    (repo / "auth/policy.py").write_text("ALLOW = False\n", encoding="utf-8")
+    for idx in range(5):
+        (repo / f"src/m{idx}.py").write_text(f"X = {idx}\n", encoding="utf-8")
+    commit_all(repo, "widen scope into auth and 6+ files")
+    chk3 = json.loads(run_py(CHECK_IMPL, repo, "lite-feat", "--project-root", str(repo)).stdout)
+    assert chk3["verification_tier"]["declared"] == "lite"
+    assert chk3["verification_tier"]["effective"] == "standard"
+    assert chk3["verification_tier"]["escalation_required"] is True
+    reasons = " ".join(chk3["verification_tier"]["escalation_reasons"])
+    assert "security/migration/agent-config" in reasons
+    assert "exceeds lite limit" in reasons
+
+    # 3. evaluate_plan validates Verification tier values (invalid tier fails structurally_complete).
+    bad_plan_dir = repo / "tmp-bad-tier"
+    write_feature_plan_bundle(bad_plan_dir, include_all_layers=True, prose_write_set=False)
+    p = bad_plan_dir / "plan.md"
+    p.write_text(p.read_text(encoding="utf-8").replace("Base revision: abc1234", "Base revision: abc1234\nVerification tier: bogus"), encoding="utf-8")
+    ev_bad = run_py(EVAL_PLAN, repo, str(bad_plan_dir), "--type", "feature")
+    assert ev_bad.returncode == 1
+    assert json.loads(ev_bad.stdout)["invalid_verification_tier"] is True

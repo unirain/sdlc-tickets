@@ -13,6 +13,8 @@ Specification: [Approved reference]
 Specification version: [Exact version]
 Repository: [Identity]
 Base revision: [Verified revision]
+Verification tier: lite | standard | strict
+Verification tier rationale: [1-sentence risk justification; lite requires low-risk single-module scope]
 
 ## Outcome and Scope
 
@@ -52,7 +54,9 @@ Base revision: [Verified revision]
 
 ## UI and Experience Work
 
-[Routes/components/states/accessibility/design system/analytics/visual verification, or Not applicable — reason.]
+[Routes/components/states/accessibility/design system/analytics, or Not applicable — reason.]
+
+- Visual feedback loop: [Reference mock / viewports (e.g. 1440x900, 390x844) / required states (default, empty, loading, error) / browser or screenshot tool / 2–3 inner-loop iterations saving screenshots under `.codex/tickets/reviews/screenshots/`, or Not applicable — no UI surface changed]
 
 ## Tests, Evals, and Evidence
 

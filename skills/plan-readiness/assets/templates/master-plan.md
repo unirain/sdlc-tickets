@@ -9,6 +9,8 @@ Specification: [Approved reference]
 Specification version: [Exact version]
 Repository: [Identity]
 Base revision: [Verified revision]
+Verification tier: lite | standard | strict
+Verification tier rationale: [1-sentence risk justification]
 Last updated: [Date]
 
 ## Planning Objective

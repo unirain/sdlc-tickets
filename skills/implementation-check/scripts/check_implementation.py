@@ -32,6 +32,21 @@ TEST_PATH_PATTERNS = (
     re.compile(r"_test\.[^/]+$", re.I),
     re.compile(r"\.(?:test|spec)\.[^/]+$", re.I),
 )
+UI_FILE_EXTS = {
+    ".html", ".htm", ".css", ".scss", ".sass", ".less",
+    ".jsx", ".tsx", ".vue", ".svelte", ".astro",
+}
+SCREENSHOT_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+SENSITIVE_PATH_PATTERNS = (
+    re.compile(
+        r"(?:^|/)(?:auth|security|rbac|tenant|permission|migrations?|alembic|hooks|rules|skills|\.claude-plugin|\.github/workflows)/",
+        re.I,
+    ),
+    re.compile(r"(?:^|/)(?:pretool_guard\.py|hooks\.json|settings\.json)$", re.I),
+)
+VERIFICATION_TIERS = ("lite", "standard", "strict")
+LITE_MAX_NON_TEST_FILES = 5
+LITE_MAX_TOP_MODULES = 2
 
 
 def load_tickets_module() -> Any:
@@ -127,6 +142,24 @@ def is_test_path(path: str, planned_tests: list[str]) -> bool:
     return any(regex.search(norm) for regex in TEST_PATH_PATTERNS)
 
 
+def is_ui_path(path: str) -> bool:
+    norm = strip_dot_slash(path)
+    return Path(norm).suffix.lower() in UI_FILE_EXTS
+
+
+def is_sensitive_path(path: str) -> bool:
+    norm = strip_dot_slash(path)
+    return any(regex.search(norm) for regex in SENSITIVE_PATH_PATTERNS)
+
+
+def top_module_of(path: str) -> str:
+    norm = strip_dot_slash(path)
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 2 and parts[0] in ("src", "app", "pkg", "lib", "packages", "services", "skills"):
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0] if parts else norm
+
+
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -140,6 +173,8 @@ def collect_plan_contracts(
     planned_commands: list[str] = []
     plan_ids: dict[str, set[str]] = {}
     task_files_inspected: list[str] = []
+    declared_tier: str | None = None
+    requires_independent_test = False
 
     def add_unique(target: list[str], items: list[str]) -> None:
         for item in items:
@@ -154,6 +189,8 @@ def collect_plan_contracts(
             "planned_commands": planned_commands,
             "plan_id_inventory": {},
             "task_files_inspected": task_files_inspected,
+            "declared_tier": declared_tier,
+            "requires_independent_test": requires_independent_test,
         }
 
     master = plan_dir / "plan.md"
@@ -162,6 +199,15 @@ def collect_plan_contracts(
 
     for doc in all_docs:
         text = doc.read_text(encoding="utf-8", errors="replace")
+        if doc == master:
+            raw_tier = field_value(text, "Verification tier").lower().split()[0] if field_value(text, "Verification tier") else ""
+            if raw_tier in VERIFICATION_TIERS:
+                declared_tier = raw_tier
+            for line in text.splitlines():
+                if "|" in line and "independent-test" in line.lower() and "not applicable" not in line.lower():
+                    if not re.search(r"\|\s*layer\s*\|", line, re.I):
+                        requires_independent_test = True
+                        break
         for prefix, number in PLAN_ID_RE.findall(text):
             plan_ids.setdefault(prefix, set()).add(f"{prefix}-{number}")
 
@@ -200,6 +246,8 @@ def collect_plan_contracts(
         "planned_commands": planned_commands,
         "plan_id_inventory": {k: sorted(v) for k, v in sorted(plan_ids.items())},
         "task_files_inspected": task_files_inspected,
+        "declared_tier": declared_tier,
+        "requires_independent_test": requires_independent_test,
     }
 
 
@@ -390,7 +438,7 @@ def check_role_boundaries(
                 ),
             }
         )
-    if role == "implementation-checker" and not expect_fingerprint:
+    if role in ("implementation-checker", "lite-verifier") and not expect_fingerprint:
         # Without an explicit baseline fingerprint, assert zero dirty non-ledger files in working tree.
         wt = collect_git_changes(tickets_mod, ctx, None, "HEAD")
         for item in wt["changed_files"]:
@@ -399,7 +447,7 @@ def check_role_boundaries(
                     {
                         "rule": "readonly-dirty-worktree",
                         "path": item["path"],
-                        "detail": f"Uncommitted non-ledger change present during implementation-checker audit: {item['path']}",
+                        "detail": f"Uncommitted non-ledger change present during {role} audit: {item['path']}",
                     }
                 )
     elif role == "independent-tester":
@@ -463,7 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--enforce-role",
-        choices=("implementation-checker", "independent-tester"),
+        choices=("implementation-checker", "independent-tester", "lite-verifier"),
         help="Deterministically enforce role write boundary (exits 1 on violation).",
     )
     parser.add_argument(
@@ -550,6 +598,9 @@ def main(argv: list[str] | None = None) -> int:
     test_files_changed: list[dict[str, Any]] = []
     deleted_test_files: list[str] = []
     test_net_line_loss: list[dict[str, Any]] = []
+    ui_files_changed: list[str] = []
+    sensitive_files_changed: list[str] = []
+    non_test_code_files: list[str] = []
 
     for item in git_info["changed_files"]:
         path = item["path"]
@@ -582,14 +633,69 @@ def main(argv: list[str] | None = None) -> int:
                     deleted_test_files.append(path)
                 elif deleted > added:
                     test_net_line_loss.append(test_entry)
+            else:
+                non_test_code_files.append(path)
+                if is_ui_path(path):
+                    ui_files_changed.append(path)
+                if is_sensitive_path(path):
+                    sensitive_files_changed.append(path)
 
-    # 4. Local reviews & REVIEW.md discovery
+    # 4. Local reviews, UI visual evidence & REVIEW.md discovery
     reviews_dir = ctx.state_dir / "reviews"
     existing_reviews = (
         sorted(str(p) for p in reviews_dir.glob(f"{ticket['id']}-*.md"))
         if reviews_dir.is_dir()
         else []
     )
+    screenshots_dir = reviews_dir / "screenshots"
+    visual_evidence_files = (
+        sorted(
+            str(p)
+            for p in screenshots_dir.glob(f"{ticket['id']}-*")
+            if p.is_file() and p.suffix.lower() in SCREENSHOT_EXTS
+        )
+        if screenshots_dir.is_dir()
+        else []
+    )
+    needs_visual_check = bool(ui_files_changed) and not bool(visual_evidence_files)
+
+    # 5. Verification tiering & deterministic auto-escalation (anti-downgrade guardrail)
+    declared_tier = (
+        ticket.get("verification_tier")
+        or plan_contracts.get("declared_tier")
+        or ("lite" if ticket.get("kind") == "fix" else "standard")
+    )
+    top_modules = sorted({top_module_of(p) for p in non_test_code_files})
+    escalation_reasons: list[str] = []
+    if declared_tier == "lite":
+        if protected_hits:
+            escalation_reasons.append(f"touched Protected files/surfaces ({len(protected_hits)})")
+        if sensitive_files_changed:
+            escalation_reasons.append(
+                f"touched security/migration/agent-config surfaces ({', '.join(sensitive_files_changed[:3])})"
+            )
+        if len(non_test_code_files) > LITE_MAX_NON_TEST_FILES:
+            escalation_reasons.append(
+                f"changed {len(non_test_code_files)} non-test files (exceeds lite limit {LITE_MAX_NON_TEST_FILES})"
+            )
+        if len(top_modules) > LITE_MAX_TOP_MODULES:
+            escalation_reasons.append(
+                f"changes span {len(top_modules)} top-level modules ({', '.join(top_modules[:4])})"
+            )
+        if unplanned_files:
+            escalation_reasons.append(
+                f"changed {len(unplanned_files)} unplanned file(s) outside Expected write set"
+            )
+        if deleted_test_files or test_net_line_loss:
+            escalation_reasons.append("deleted or weakened existing test assertions")
+        if ticket.get("kind") == "feature" and plan_contracts.get("requires_independent_test"):
+            escalation_reasons.append("plan.md assigns outer-loop test layers to independent-test")
+        if int(ticket.get("rework_round") or 0) >= 1:
+            escalation_reasons.append("rework round >= 1 requires full dual-loop verification")
+
+    effective_tier = "standard" if (declared_tier == "lite" and escalation_reasons) else declared_tier
+    tier_escalation_required = bool(escalation_reasons)
+
     head_short = (git_info["head_commit"] or "working")[:8]
     suggested_report = str(reviews_dir / f"{ticket['id']}-check-{head_short}.md")
     review_md = ctx.root / "REVIEW.md"
@@ -626,9 +732,26 @@ def main(argv: list[str] | None = None) -> int:
             "open_followups": ticket["open_followups"],
             "active_branches": ticket["active_branches"],
             "verification_status": ticket.get("verification_status"),
+            "verification_tier": declared_tier,
+            "eval_cases": ticket.get("eval_cases") or [],
+            "test_lock": ticket.get("test_lock"),
             "rework_round": ticket.get("rework_round", 0),
             "max_rework_rounds": ticket.get("max_rework_rounds", 2),
             "rework_fuse_tripped": ticket.get("rework_fuse_tripped", False),
+        },
+        "verification_tier": {
+            "declared": declared_tier,
+            "effective": effective_tier,
+            "escalation_required": tier_escalation_required,
+            "escalation_reasons": escalation_reasons,
+            "non_test_code_files_count": len(non_test_code_files),
+            "top_modules": top_modules,
+            "sensitive_files_changed": sensitive_files_changed,
+        },
+        "ui_verification": {
+            "ui_files_changed": ui_files_changed,
+            "visual_evidence_files": visual_evidence_files,
+            "needs_visual_check": needs_visual_check,
         },
         "rework_context": {
             "previous_rework_round": ticket.get("rework_round", 0),

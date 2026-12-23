@@ -340,6 +340,17 @@ def main() -> int:
         layer for layer in EXPECTED_TEST_LAYERS if not re.search(rf"\b{re.escape(layer)}\b", test_section_text)
     ]
 
+    raw_tier = field(master_text, "Verification tier")
+    invalid_verification_tier = False
+    verification_tier = "standard"
+    if raw_tier:
+        cleaned_tier = raw_tier.strip().lower()
+        if cleaned_tier in {"lite", "standard", "strict"}:
+            verification_tier = cleaned_tier
+        else:
+            invalid_verification_tier = True
+            verification_tier = raw_tier.strip()
+
     blocking_task_issues = {identifier: issues for identifier, issues in task_issues.items() if issues}
     task_plan_count = len(task_issues)
     missing_task_plans = task_plan_count == 0
@@ -348,11 +359,13 @@ def main() -> int:
         missing_headings, empty_headings, unresolved, duplicate_ids, missing_dependencies,
         cycles, worktree_collisions, write_set_collisions, missing_families,
         missing_metadata, missing_task_parents, missing_task_plans,
-        blocking_task_issues, missing_test_layers,
+        blocking_task_issues, missing_test_layers, invalid_verification_tier,
     ])
 
     result = {
         "type": work_type,
+        "verification_tier": verification_tier,
+        "invalid_verification_tier": invalid_verification_tier,
         "artifact_sha256": artifact_hashes[str(master)],
         "bundle_sha256": bundle_digest,
         "artifact_hashes": artifact_hashes,

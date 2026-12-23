@@ -64,11 +64,13 @@ EVENT_TYPES = (
     "handoff",
     "decision",
     "verification",
+    "test_lock",
 )
 VERIFY_VERDICTS = ("pass", "pass-with-followups", "fail-rework", "fail-drift")
 PASSING_VERDICTS = ("pass", "pass-with-followups")
 VERIFY_SCOPES = ("full", "task", "fix")
 VERIFY_STAGES = ("check", "test")
+VERIFICATION_TIERS = ("lite", "standard", "strict")
 MAX_AUTO_REWORK_ROUNDS = 2
 EVALUATOR_MODES = ("isolated-subagent", "standalone-session", "self-check-fallback")
 TICKET_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{1,79}")
@@ -501,6 +503,19 @@ def empty_ticket(ticket_id: str) -> dict[str, Any]:
         "latest_verification": None,
         "verification_status": "unverified",
         "verification_stale_reason": "",
+        "verification_tier": None,
+        "eval_cases": [],
+        "test_lock": {
+            "locked": False,
+            "explicit": False,
+            "action": None,
+            "effective_mode": "none",
+            "active": False,
+            "at": None,
+            "reason": "",
+            "repro_tests": [],
+            "history": [],
+        },
         "rework_round": 0,
         "max_rework_rounds": MAX_AUTO_REWORK_ROUNDS,
         "rework_fuse_tripped": False,
@@ -532,6 +547,8 @@ def describe_event(event: dict[str, Any]) -> str:
         parts = [", ".join(Path(doc.get("path", "")).name for doc in data.get("docs", []))]
         if data.get("tasks"):
             parts.append(f"tasks {', '.join(data['tasks'])}")
+        if data.get("tier"):
+            parts.append(f"tier {data['tier']}")
         return "Mandate approved: " + "; ".join(part for part in parts if part)
     if kind == "branch":
         tasks = f" for {', '.join(data['tasks'])}" if data.get("tasks") else ""
@@ -551,6 +568,7 @@ def describe_event(event: dict[str, Any]) -> str:
     if kind == "verification":
         stage = data.get("stage") or "check"
         scope = data.get("scope") or "full"
+        tier = data.get("tier") or ""
         task = f" {data['task']}" if data.get("task") else ""
         commit = (data.get("commit") or "")[:8]
         mode = data.get("evaluator_mode") or ""
@@ -558,13 +576,27 @@ def describe_event(event: dict[str, Any]) -> str:
         note = f" — {data['note']}" if data.get("note") else ""
         stage_tag = f" [{stage}]" if stage != "check" else ""
         parts = [f"Verification{stage_tag} ({scope}{task}) → {data.get('verdict')}"]
+        if tier:
+            parts.append(f"[tier:{tier}]")
         if isinstance(round_num, int) and round_num > 0:
             parts.append(f"round {round_num}/{MAX_AUTO_REWORK_ROUNDS}")
         if mode:
             parts.append(f"[{mode}]")
         if commit:
             parts.append(commit)
+        if data.get("eval_case"):
+            parts.append(f"(eval:{data['eval_case']})")
         return " ".join(parts) + note
+    if kind == "test_lock":
+        action = data.get("action") or "lock"
+        repro = data.get("repro_tests") or []
+        reason = data.get("reason") or data.get("note") or ""
+        label = "Test lock enabled" if action == "lock" else "Test lock unlocked"
+        if repro:
+            label += f" ({', '.join(repro)})"
+        if reason:
+            label += f" — {reason}"
+        return label
     return kind
 
 
@@ -664,6 +696,9 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
         elif kind == "decision":
             ticket["decisions"].append({"at": event["at"], "text": data.get("text", "")})
         elif kind == "verification":
+            eval_case = data.get("eval_case") or ""
+            if eval_case and eval_case not in ticket["eval_cases"]:
+                ticket["eval_cases"].append(eval_case)
             ticket["verifications"].append(
                 {
                     "id": event["id"],
@@ -671,10 +706,12 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
                     "stage": data.get("stage") or "check",
                     "verdict": data.get("verdict"),
                     "scope": data.get("scope") or "full",
+                    "tier": data.get("tier") or "",
                     "task": data.get("task") or "",
                     "evaluator_mode": data.get("evaluator_mode") or "",
                     "commit": data.get("commit") or "",
                     "report": data.get("report") or "",
+                    "eval_case": eval_case,
                     "note": data.get("note") or "",
                     "round": data.get("round"),
                     "blockers": list(data.get("blockers") or []),
@@ -684,6 +721,32 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
                     "_order": order_key,
                 }
             )
+        elif kind == "test_lock":
+            action = data.get("action") or "lock"
+            repro = [item for item in (data.get("repro_tests") or []) if item]
+            merged_repro = list(dict.fromkeys(list(ticket["test_lock"].get("repro_tests") or []) + repro))
+            reason = data.get("reason") or data.get("note") or ""
+            history = list(ticket["test_lock"].get("history") or [])
+            history.append(
+                {
+                    "action": action,
+                    "at": event["at"],
+                    "reason": reason,
+                    "repro_tests": repro,
+                }
+            )
+            ticket["test_lock"] = {
+                "locked": action == "lock",
+                "explicit": True,
+                "action": action,
+                "effective_mode": "none",
+                "active": False,
+                "at": event["at"],
+                "reason": reason,
+                "repro_tests": merged_repro,
+                "history": history,
+                "_order": order_key,
+            }
 
     for ticket in tickets.values():
         ticket["uncommitted"] = sorted(set(ticket["uncommitted"]))
@@ -832,6 +895,60 @@ def build_verification_feedback(
     }
 
 
+def read_plan_verification_tier(ctx: Context, ticket_id: str) -> str | None:
+    plan_path = ctx.plans_dir / ticket_id / "plan.md"
+    if not plan_path.is_file():
+        return None
+    try:
+        text = plan_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"^Verification tier:\s*(lite|standard|strict)\b", text, re.I | re.M)
+    return match.group(1).lower() if match else None
+
+
+def resolve_ticket_tier_and_test_lock(ctx: Context, ticket: dict[str, Any], chosen_order: Any) -> None:
+    mandate_tier = ((ticket.get("mandate") or {}).get("tier") or "").strip().lower()
+    if mandate_tier in VERIFICATION_TIERS:
+        tier = mandate_tier
+    else:
+        plan_tier = read_plan_verification_tier(ctx, ticket["id"])
+        if plan_tier in VERIFICATION_TIERS:
+            tier = plan_tier
+        else:
+            tier = "lite" if ticket.get("kind") == "fix" else "standard"
+    ticket["verification_tier"] = tier
+
+    tl = ticket["test_lock"]
+    tl_order = tl.pop("_order", None)
+    phase = ticket.get("phase")
+    feedback = ticket.get("verification_feedback") or {}
+    in_auto_rework = feedback.get("action") == "auto-rework" and phase == "Executing"
+
+    explicit_unlock_active = (
+        bool(tl.get("explicit"))
+        and tl.get("action") == "unlock"
+        and (
+            not in_auto_rework
+            or chosen_order is None
+            or (tl_order is not None and tl_order > chosen_order)
+        )
+    )
+    if explicit_unlock_active:
+        effective_mode = "unlocked"
+    elif bool(tl.get("explicit")) and tl.get("action") == "lock" and phase in ("Executing", "Verifying"):
+        effective_mode = "strict"
+    elif in_auto_rework:
+        effective_mode = "strict" if feedback.get("stage") == "test" else "tracked-only"
+    elif ticket.get("kind") == "fix" and phase == "Executing":
+        effective_mode = "tracked-only"
+    else:
+        effective_mode = "none"
+
+    tl["effective_mode"] = effective_mode
+    tl["active"] = effective_mode in ("strict", "tracked-only")
+
+
 def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
     verifications = ticket["verifications"]
     last_work_change = ticket.pop("_last_work_change", None)
@@ -844,6 +961,7 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
         ticket["max_rework_rounds"] = MAX_AUTO_REWORK_ROUNDS
         ticket["rework_fuse_tripped"] = False
         ticket["verification_feedback"] = None
+        resolve_ticket_tier_and_test_lock(ctx, ticket, None)
         return
 
     ticket_wide = [item for item in verifications if item.get("scope") != "task"]
@@ -891,6 +1009,7 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
             )
         else:
             ticket["verification_feedback"] = None
+        resolve_ticket_tier_and_test_lock(ctx, ticket, chosen_order)
         return
 
     change_reason = changes_after_verification(ctx, chosen, chosen_order, last_work_change)
@@ -913,6 +1032,7 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
                     f"re-run readiness-eval, re-approve and refresh mandate).{report_hint}"
                 ),
             )
+            resolve_ticket_tier_and_test_lock(ctx, ticket, chosen_order)
             return
         if fuse_tripped:
             ticket["verification_stale_reason"] = (
@@ -931,6 +1051,7 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
                     f"STOP automatic fixes and escalate verbatim to human with prior review reports.{report_hint}"
                 ),
             )
+            resolve_ticket_tier_and_test_lock(ctx, ticket, chosen_order)
             return
         stage_label = "independent-test" if stage == "test" else "implementation-check"
         ticket["verification_stale_reason"] = (
@@ -957,6 +1078,7 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
             rework_changes_detected=bool(change_reason),
             summary=rework_summary,
         )
+        resolve_ticket_tier_and_test_lock(ctx, ticket, chosen_order)
         return
 
     if stage == "test":
@@ -988,6 +1110,7 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
                 rework_changes_detected=False,
                 summary=f"Outer-loop tests passed — proceed directly to pure read-only implementation-check and record verify --stage check.{report_hint}",
             )
+        resolve_ticket_tier_and_test_lock(ctx, ticket, chosen_order)
         return
 
     if change_reason:
@@ -1029,6 +1152,7 @@ def evaluate_ticket_verification(ctx: Context, ticket: dict[str, Any]) -> None:
             rework_changes_detected=False,
             summary=f"Fresh verification passed — present report verbatim for human acceptance, then integrate / Done.{report_hint}",
         )
+    resolve_ticket_tier_and_test_lock(ctx, ticket, chosen_order)
 
 
 def load_tickets(ctx: Context, *, include_branches: bool = True) -> tuple[dict[str, dict[str, Any]], Ledger]:
@@ -1246,14 +1370,29 @@ def phase_guidance(
                 f"re-run `independent-test` (if needed) and pure read-only `implementation-check` in a fresh context before `Done`."
             )
     if phase == "Verifying":
+        tier = (ticket or {}).get("verification_tier") or ("lite" if kind == "fix" else "standard")
+        if tier == "lite":
+            return (
+                f"Phase gate ({kind or 'feature'} · Verifying · tier=lite): run read-only `lite-verifier` "
+                f"(app/CLI + changed path + 2 neighboring flows + existing tests + compact `implementation-check`) "
+                f"for `{ticket_id}` and record `verify --stage check --tier lite` before `integrate` / `Done` "
+                "(auto-escalates to `standard` if high-risk signals trigger)."
+            )
+        if tier == "strict":
+            return (
+                f"Phase gate ({kind or 'feature'} · Verifying · tier=strict): run `independent-test` "
+                f"(outer-loop black-box tests) → pure read-only `implementation-check` + Continuous Evals "
+                f"for `{ticket_id}`, record `verify --tier strict --eval-case ...`, and complete human "
+                "line-by-line review of critical paths before `integrate` / `Done`."
+            )
         if kind == "feature":
             return (
-                f"Phase gate (feature · Verifying): run `independent-test` (for planned outer-loop "
+                f"Phase gate (feature · Verifying · tier=standard): run `independent-test` (for planned outer-loop "
                 f"tests) then pure read-only `implementation-check` for `{ticket_id}`, record `verify`, "
                 "and obtain human acceptance before `integrate` / `Done`."
             )
         return (
-            f"Verification check ({kind or 'fix'} · Verifying): run lightweight `implementation-check` "
+            f"Verification check ({kind or 'fix'} · Verifying · tier={tier}): run lightweight `implementation-check` "
             f"(and `independent-test` if regression coverage is needed) for `{ticket_id}` and record `verify` before `Done`."
         )
     return None
@@ -1332,6 +1471,11 @@ def cmd_phase(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
                     f"Marked {ticket.get('kind') or 'fix'} ticket Done without a fresh passing "
                     f"verification (status: {v_status}{detail}); consider running lightweight implementation-check"
                 )
+        if ticket.get("kind") == "fix" and (ctx.root / "evals").is_dir() and not ticket.get("eval_cases"):
+            warnings.append(
+                f"No permanent eval case linked for fix ticket {ticket['id']}; consider running "
+                f"`run_evals.py --scaffold-from-ticket {ticket['id']} --out evals/`"
+            )
     event = write_event(
         ctx,
         ticket["id"],
@@ -1378,19 +1522,26 @@ def cmd_mandate(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     if not docs and not args.task:
         raise TicketError("Provide at least one --doc or --task")
     base = args.base or (git_out(ctx.root, "rev-parse", "--short", "HEAD") if ctx.is_git else None)
+    tier = getattr(args, "tier", None) or read_plan_verification_tier(ctx, ticket["id"])
+    data: dict[str, Any] = {
+        "docs": docs,
+        "tasks": clean_list(args.task, "task"),
+        "base": base,
+        "note": clean_text(args.note, "note"),
+    }
+    if tier in VERIFICATION_TIERS:
+        data["tier"] = tier
     event = write_event(
         ctx,
         ticket["id"],
         "mandate",
-        {
-            "docs": docs,
-            "tasks": clean_list(args.task, "task"),
-            "base": base,
-            "note": clean_text(args.note, "note"),
-        },
+        data,
         args.at,
     )
-    return {"ticket": ticket["id"], "docs": docs, "file": event["_path"]}
+    out: dict[str, Any] = {"ticket": ticket["id"], "docs": docs, "file": event["_path"]}
+    if tier in VERIFICATION_TIERS:
+        out["tier"] = tier
+    return out
 
 
 def cmd_branch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
@@ -1488,6 +1639,31 @@ def cmd_decision(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     return {"ticket": ticket["id"], "file": event["_path"]}
 
 
+def cmd_test_lock(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    tickets, _ = load_tickets(ctx)
+    ticket = require_ticket(tickets, args.ticket_id)
+    action = "lock" if args.lock else "unlock"
+    reason = clean_text(args.reason, "reason")
+    if action == "unlock" and not reason:
+        raise TicketError("Unlocking test-lock requires --reason explaining human authorization")
+    repro_tests = clean_list(args.repro_test, "repro_test")
+    data: dict[str, Any] = {
+        "action": action,
+        "reason": reason,
+    }
+    if repro_tests:
+        data["repro_tests"] = repro_tests
+    event = write_event(ctx, ticket["id"], "test_lock", data, args.at)
+    updated_tickets, _ = load_tickets(ctx)
+    updated = updated_tickets[ticket["id"]]
+    return {
+        "ticket": ticket["id"],
+        "action": action,
+        "test_lock": updated["test_lock"],
+        "file": event["_path"],
+    }
+
+
 def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
     tickets, _ = load_tickets(ctx)
     ticket = require_ticket(tickets, args.ticket_id)
@@ -1500,6 +1676,10 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             scope = "fix"
         else:
             scope = "full"
+    tier = getattr(args, "tier", None) or ticket.get("verification_tier") or (
+        "lite" if ticket.get("kind") == "fix" else "standard"
+    )
+    eval_case = clean_text(getattr(args, "eval_case", None), "eval_case")
     commit = clean_text(args.commit, "commit")
     if not commit and ctx.is_git:
         commit = git_out(ctx.root, "rev-parse", "HEAD") or ""
@@ -1520,6 +1700,7 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "stage": stage,
         "verdict": args.verdict,
         "scope": scope,
+        "tier": tier,
         "task": clean_text(args.task, "task"),
         "evaluator_mode": args.evaluator_mode,
         "commit": commit,
@@ -1527,6 +1708,8 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "note": clean_text(args.note, "note"),
         "mandate_docs": mandate_docs,
     }
+    if eval_case:
+        data["eval_case"] = eval_case
     if effective_round is not None:
         data["round"] = effective_round
     if blockers:
@@ -1617,6 +1800,7 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "stage": stage,
         "verdict": args.verdict,
         "scope": scope,
+        "tier": tier,
         "evaluator_mode": args.evaluator_mode,
         "commit": commit,
         "file": event["_path"],
@@ -1631,6 +1815,8 @@ def cmd_verify(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         "affected_tasks": affected_tasks,
         "warnings": warnings,
     }
+    if eval_case:
+        result["eval_case"] = eval_case
     if guidance:
         result["guidance"] = guidance
     if next_skill:
@@ -1770,6 +1956,9 @@ def ticket_digest(ticket: dict[str, Any]) -> dict[str, Any]:
             "open_followups",
             "active_branches",
             "verification_status",
+            "verification_tier",
+            "test_lock",
+            "eval_cases",
             "rework_round",
             "rework_fuse_tripped",
             "verification_feedback",
@@ -1864,12 +2053,18 @@ def markdown_ticket(ticket: dict[str, Any], assignment: dict[str, Any] | None) -
     lines = [
         f"# {ticket['title']} (`{ticket['id']}`)",
         "",
-        f"- Kind: `{ticket['kind']}`  Phase: `{ticket['phase']}`"
+        f"- Kind: `{ticket['kind']}`  Phase: `{ticket['phase']}`  Tier: `{ticket.get('verification_tier') or 'standard'}`"
         + (f"  Parent: `{ticket['parent']}`" if ticket["parent"] else ""),
         f"- Tasks: {ticket['task_done']}/{ticket['task_total']} done",
         f"- Active branches: {', '.join(ticket['active_branches']) or '(none)'}",
         f"- Updated: {ticket['updated_at']}",
     ]
+    tl = ticket.get("test_lock") or {}
+    if tl.get("active") or tl.get("explicit"):
+        lines.append(
+            f"- Test lock: `{tl.get('effective_mode')}`"
+            + (f" ({tl['reason']})" if tl.get("reason") else "")
+        )
     if ticket["not_on_main"]:
         lines.append(f"- ⚠ {ticket['not_on_main']} event(s) not yet on main")
     if ticket["uncommitted"]:
@@ -2400,6 +2595,7 @@ def build_parser() -> argparse.ArgumentParser:
     mandate.add_argument("ticket_id")
     mandate.add_argument("--doc", action="append")
     mandate.add_argument("--task", action="append")
+    mandate.add_argument("--tier", choices=VERIFICATION_TIERS, help="Approved verification tier (lite|standard|strict).")
     mandate.add_argument("--base")
     mandate.add_argument("--note")
     add_at(mandate)
@@ -2446,6 +2642,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--verdict", choices=VERIFY_VERDICTS, required=True)
     verify.add_argument("--stage", choices=VERIFY_STAGES, default="check", help="Verification stage: test or check.")
     verify.add_argument("--scope", choices=VERIFY_SCOPES)
+    verify.add_argument("--tier", choices=VERIFICATION_TIERS, help="Verification tier applied (lite|standard|strict).")
     verify.add_argument("--task", help="Task ID when recording a task-scoped check.")
     verify.add_argument(
         "--evaluator-mode",
@@ -2454,6 +2651,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("--commit", help="Verified commit SHA (defaults to current HEAD).")
     verify.add_argument("--report", help="Local report path under .codex/tickets/reviews/.")
+    verify.add_argument("--eval-case", help="Optional permanent eval file path linked to this verification.")
     verify.add_argument("--note")
     verify.add_argument("--blocker", action="append", help="Structured blocker finding for rework feedback.")
     verify.add_argument("--drift-item", action="append", help="Structured design/spec drift item for human escalation.")
@@ -2466,6 +2664,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("--session", help="Optional bound session id whose local assignment blockers/next_steps should be synced.")
     add_at(verify)
+
+    tlock = sub.add_parser("test-lock", help="Explicitly lock or unlock Builder edits to test files (audited in Git ledger).")
+    tlock.add_argument("ticket_id")
+    tl_group = tlock.add_mutually_exclusive_group(required=True)
+    tl_group.add_argument("--lock", action="store_true", help="Lock all test-file edits (strict mode after Red test commit).")
+    tl_group.add_argument("--unlock", action="store_true", help="Unlock test-file edits with human authorization (--reason required).")
+    tlock.add_argument("--repro-test", action="append", help="Reproduction test file path(s) recorded when locking.")
+    tlock.add_argument("--reason", help="Reason / human authorization note (required for --unlock).")
+    add_at(tlock)
 
     doctor = sub.add_parser("doctor", help="Check ledger integrity and worktree cleanup safety.")
     doctor.add_argument("--before-cleanup", metavar="WORKTREE")
@@ -2494,6 +2701,7 @@ COMMANDS = {
     "integrate": cmd_integrate,
     "decision": cmd_decision,
     "verify": cmd_verify,
+    "test-lock": cmd_test_lock,
     "attach": cmd_attach,
     "detach": cmd_detach,
     "handoff": cmd_handoff,

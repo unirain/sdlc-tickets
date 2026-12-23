@@ -19,11 +19,13 @@ Audit a completed implementation from a **clean, pure read-only context** separa
 - **Evidence before opinions.** Treat Agent Execution Reports and chat summaries as unverified claims. Inspect the real git diff, read the changed files, run `check_implementation.py`, and execute verification commands yourself.
 - **Honest fallback.** If isolated context is unavailable, explicitly mark `Evaluator mode: self-check-fallback (NOT independently verified)` in both the report and `tickets.py verify --evaluator-mode self-check-fallback`.
 
-## Supported modes
+## Supported modes & verification tiers
 
-| Mode | When to use | Anchor baseline |
+| Mode / Tier | When to use | Anchor baseline |
 |---|---|---|
-| `full` *(default for `feature`)* | `Verifying` gate before `integrate` / `Done` | Ticket Mandate + `intent.md` + `spec.md` + `plan.md` + all `TASK-*` + `independent-test` report |
+| `full` + `standard` *(default for `feature`)* | `Verifying` gate after `independent-test` | Ticket Mandate + `intent.md` + `spec.md` + `plan.md` + all `TASK-*` + `independent-test` report |
+| `full` / `fix` + `lite` (`lite-verifier`) | Low-risk `fix`/`followup` or single-module `feature` with no escalation triggers | Ticket Goal/Mandate + app/CLI live check (+ 2 neighboring flows) + existing tests + compact 3-pass check |
+| `full` + `strict` | Auth/tenant/security, payments/compliance, migrations, or `rules/`/`skills/`/`hooks/` changes | Full `standard` + mandatory Continuous Evals (`run_evals.py` / `--eval-case`) + human critical-path line review |
 | `task` (`--task TASK-NNN`) | Early drift check after a single high-risk `TASK` | Specific `TASK-NNN` plan + linked Spec IDs + parent architecture/decisions |
 | `fix` | Lightweight verification for `fix` tickets or `followup`s | Ticket Goal / Follow-up + regression test + unchanged-behavior boundary + smoke check |
 
@@ -45,7 +47,10 @@ Inspect every deterministic flag in the JSON output:
 - `unplanned_files`: files changed outside `Expected write set` must be explicitly audited as minor tactical adaptations vs. unplanned drift.
 - `deleted_test_files` & `test_files_with_net_line_loss`: inspect diffs to confirm no test assertions were silently weakened or deleted.
 - `spec_id_inventory` & `plan_id_inventory`: mandatory checklist — every ID must be accounted for in Pass 3.
-- `existing_local_reviews`: check whether `independent-test` already ran for the current commit. If `plan.md` requires outer-loop tests (`Functional` black-box / `Integration` / `Smoke` / `E2E`) that have not been written or run, either require running [independent-test](../independent-test/SKILL.md) first or flag the missing layer as a `[BLOCKER]`.
+- `existing_local_reviews`: check whether `independent-test` already ran for the current commit. For `effective_tier` in `("standard", "strict")`, if `plan.md` requires outer-loop tests (`Functional` black-box / `Integration` / `Smoke` / `E2E`) that have not been written or run, either require running [independent-test](../independent-test/SKILL.md) first or flag the missing layer as a `[BLOCKER]`.
+- `verification_tier`: inspect `declared`, `effective`, `escalation_required`, and `escalation_reasons`. If a `lite` ticket tripped auto-escalation, require full `standard` dual-loop verification before certification.
+- `ui_verification`: if `ui_files_changed` is non-empty and `needs_visual_check` is `true`, verify whether UI screenshots/browser checks were executed or explicitly justified under `What Was NOT Checked` due to unavailable tooling.
+- `ticket.test_lock`: inspect whether `test-lock` was manually unlocked (`history`) during `fix` or rework and verify every unlocked test change was genuinely human-authorized rather than assertion weakening.
 - `review_md_path`: if the repository has a root `REVIEW.md`, read it and enforce its rules alongside the passes below.
 
 ### Step 1: Pass 1 — Code & Test Verification (Empirical)
@@ -102,11 +107,13 @@ python3 <skills-root>/implementation-check/scripts/check_implementation.py <tick
 ```bash
 python3 <skills-root>/manage-tickets/scripts/tickets.py verify <ticket-id> \
   --stage check \
+  --tier lite|standard|strict \
   --verdict pass|pass-with-followups|fail-rework|fail-drift \
   --scope full|task|fix [--task TASK-NNN] \
   --evaluator-mode isolated-subagent|standalone-session|self-check-fallback \
   --commit <head-sha> \
   --report <local-report-path> \
+  [--eval-case evals/<id>.json] \
   [--blocker "<file:line or ID — concrete fix required>"] \
   [--drift-item "<DEC-NNN / FR-NNN / Mandate — material drift>"] \
   [--affected-task TASK-NNN] \
@@ -133,9 +140,10 @@ Read the structured JSON output returned by `tickets.py verify` (or `tickets.py 
     - **Choice A (Rework code to match approved design):** once the human approves A, return to `Executing`, rework code to restore alignment, commit, and re-run `Verifying` in a fresh context.
     - **Choice B (Revise Spec/Plan):** once the human approves B, return to `Spec` or `Plan`, revise docs, run `readiness-eval`, obtain human re-approval, refresh `mandate` (which resets the rework counter), then re-verify.
 
-## Optional PreToolUse Write-Boundary Guardrail
+## Default PreToolUse Write-Boundary & Test-Lock Guardrail
 
-To upgrade write boundaries from post-check to real-time tool blocking in Claude Code / Codex, wire the bundled zero-dependency script `scripts/pretool_guard.py` into project `PreToolUse` hooks (setting `SDLC_AGENT_ROLE=implementation-checker|independent-tester|readiness-evaluator|builder`):
-- Blocks `Edit`/`Write` and mutating `Bash` for read-only roles (`implementation-checker`, `readiness-evaluator`).
-- Blocks non-test file edits for `independent-tester`.
-- Blocks edits to approved `Mandate` docs and `Protected files/surfaces` for `builder` during `Executing` / `Verifying`.
+`scripts/pretool_guard.py` (zero-dependency Python stdlib) is wired by default into Claude Code (`hooks/hooks.json`) and Codex (`codex/hooks.json.template`, opt-out via `install.sh --no-guard`). It resolves the active role automatically from `--role`, `SDLC_AGENT_ROLE`, or the hook event's `agent_type` / `subagent_type` (defaulting to `builder`), and silently passes in non-Git directories or unbound sessions:
+- Blocks `Edit`/`Write` and mutating `Bash` for read-only roles (`implementation-checker`, `readiness-evaluator`, `lite-verifier`).
+- Blocks non-test edits and mutating `Bash` on non-test paths for `independent-tester`.
+- Blocks edits and destructive `Bash` targeting approved `Mandate` docs and `Protected files/surfaces` for `builder` during `Executing` / `Verifying`.
+- **Enforces Red→Green & Rework Test Lock:** during `fix` `Executing` and `fail-rework` rounds, blocks Builder edits/deletions (including mutating `Bash`) on existing committed tests in `HEAD` (and all test files when `stage == "test"` rework or explicit `tickets.py test-lock <id> --lock` is active), while allowing brand-new untracked reproduction tests during Red phase until committed. Human-authorized edits to an existing test use `tickets.py test-lock <id> --unlock --reason "..."`.

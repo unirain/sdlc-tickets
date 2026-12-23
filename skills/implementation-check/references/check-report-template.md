@@ -6,18 +6,21 @@ Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-check-<head-
 ## Implementation Check Report
 
 - Ticket: `<ticket-id>`
-- Mode / Scope: full | task (`TASK-NNN`) | fix
+- Mode / Scope / Tier: full | task (`TASK-NNN`) | fix · tier: `lite` | `standard` | `strict` (escalated: yes/no)
 - Base → Head: `<base-sha>` → `<head-sha>` (working tree dirty: yes/no)
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
-- Independent test report: `<local path or none>`
+- Independent test report: `<local path or none (lite tier)>`
+- Linked Continuous Eval case: `<evals/...json or none>`
 - Repository `REVIEW.md`: `<applied path or none>`
 - Verdict: PASS — READY FOR HUMAN ACCEPTANCE | PASS WITH FOLLOW-UPS | FAIL — REWORK REQUIRED | FAIL — DESIGN/SPEC DRIFT (ESCALATE TO HUMAN)
 
 ### Deterministic Pre-Check Summary (`check_implementation.py`)
 - Mandate doc integrity (SHA-256): MATCHED | DRIFT (`<details>`)
+- Verification tier check: `<declared> -> <effective>` (`escalation_reasons` or NONE)
 - Protected surface hits: NONE | `<list>`
 - Unplanned files (outside `Expected write set`): NONE | `<list>`
-- Test integrity alerts (deleted tests / net line loss): NONE | `<list>`
+- Test integrity & test-lock alerts: NONE | `<deleted/weakened tests or manual unlock history>`
+- UI visual evidence check: N/A (non-UI) | VERIFIED (`<screenshots>`) | MISSING (`<ui files>`)
 
 ### Pass 1 — Code & Test Verification
 | Layer | Status | Command | Exit | Observed Evidence |

@@ -21,9 +21,10 @@ Verify the implementation from a **clean, independent context** separate from th
 
 ## When to run (and when to slim down)
 
-- **`feature` in `Verifying` (primary trigger):** Run whenever `plan.md` specifies outer-loop tests (`Functional` black-box `AC-*`, `Integration`, `Smoke`, `E2E`, or full `Regression`), or when Builder test coverage needs independent hardening before `implementation-check`.
+- **`feature` in `Verifying` with `tier=standard` or `tier=strict` (primary trigger):** Run whenever the approved `plan.md` tier is `standard`/`strict` (or auto-escalated from `lite` by `check_implementation.py`), or whenever `plan.md` specifies outer-loop tests (`Functional` black-box `AC-*`, `Integration`, `Smoke`, `E2E`, or full `Regression`).
+- **`tier=lite` (routine `fix` / low-risk single-module `feature`):** Skip authoring new outer-loop tests and route directly to pure read-only `lite-verifier` **unless** `check_implementation.py` flags `verification_tier.escalation_required == true`.
 - **Single high-risk `TASK` (optional):** Run with `--task TASK-NNN` focus to validate a critical contract, permission boundary, or enabler early.
-- **`fix` / `followup` (lightweight):** Confirm the reproduction regression test truly fails without the fix (or accurately targets the failure mode), verify neighboring regression and smoke paths, and add missing boundary tests if needed.
+- **`fix` / `followup` (when escalated or regression hardening needed):** Confirm the reproduction regression test truly fails without the fix (or accurately targets the failure mode), verify neighboring regression and smoke paths, and add missing boundary tests if needed.
 - **Skip writing new tests** only when every applicable test layer in `plan.md` already has strong, unmocked coverage on disk — in that case, still audit Builder test integrity, execute all commands yourself, and write the test evidence report.
 
 ## Workflow
@@ -43,8 +44,9 @@ Verify the implementation from a **clean, independent context** separate from th
      - **E2E**: user-visible cross-layer workflows directly exercising `AC-*` (note real vs. sandboxed external dependencies).
      - **Regression**: explicit guards for `intent.md` `Must Remain Unchanged` invariants.
    - Keep newly written tests clean, deterministic, and idiomatic to the repository's existing test framework.
-4. **Execute the complete layered verification suite.**
+4. **Execute the complete layered verification suite (including UI visual feedback loop when UI changed).**
    - Run build, lint/typecheck (if configured), unit, functional, integration, smoke, E2E, and regression commands yourself.
+   - If `check_implementation.py` reports non-empty `ui_verification.ui_files_changed` (or `plan.md` specifies UI states), start the app/page using available browser or screenshot tooling (Playwright, Chrome DevTools MCP, or built-in browser tool), verify desktop/mobile viewports and key states (default, empty, loading, error), inspect console/network errors, and save fresh screenshot evidence under `<state-dir>/reviews/screenshots/<ticket-id>-<state>.png` (never commit binary screenshots to Git unless golden tests are planned). Only place visual verification in `What Was NOT Tested` when no browser/screenshot capability is available in the environment.
    - Record exact commands, exit codes, and concise observed outputs. Never extrapolate results from unexecuted suites.
 5. **Verify test-only write boundary deterministically.**
    - Before writing the verdict, run:

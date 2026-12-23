@@ -30,6 +30,14 @@ Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-test-<head-s
 | E2E | PASS / FAIL / N/A | `<cmd>` | `0` | `<concise output>` |
 | Regression / NFR / AI Eval | PASS / FAIL / N/A | `<cmd>` | `0` | `<concise output>` |
 
+### Visual / UI Verification
+- Applicable: Yes | Not applicable — `<reason, e.g. no UI files changed>`
+- Tooling used: `<Playwright / Chrome DevTools MCP / Browser tool / Unavailable (explain)>`
+- Viewports & states checked: `<e.g. 1440x900, 390x844; default, empty, error>`
+- Console / network errors: None | `<exact errors>`
+- Screenshot evidence paths: `<.codex/tickets/reviews/screenshots/... or none>`
+- Visual discrepancies: None | `<description>`
+
 ### Failures & Defects Found (if any)
 - `[FAIL]` `<test name / file:line>` — verifies `<spec ID or invariant>` — `<exact error and reproduction command>`
 

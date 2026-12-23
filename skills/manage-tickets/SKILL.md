@@ -12,7 +12,7 @@ A **Ticket** is one durable line of work — normally one `docs/plans/<ticket-id
 | Concept | Meaning | Where |
 |---|---|---|
 | Ticket | Durable work item; id = folder slug; `feature` or `fix` | `docs/plans/<id>/ticket.md` (Git) |
-| Event | Immutable fact, one file each: `created`, `phase`, `mandate`, `branch`, `task`, `followup`, `integrated`, `handoff`, `decision`, `verification` | `docs/plans/<id>/ticket-events/*.json` (Git) |
+| Event | Immutable fact, one file each: `created`, `phase`, `mandate`, `branch`, `task`, `followup`, `integrated`, `handoff`, `decision`, `verification`, `test_lock` | `docs/plans/<id>/ticket-events/*.json` (Git) |
 | Mandate | Approved docs (path + sha256 + status), authorized TASKs, base revision | `mandate` event |
 | Review report | Local detailed eval/test/audit reports (never committed) | `.codex/tickets/reviews/` (local, shared) |
 | Follow-up | Small fix attached to a Ticket (`FU-001`), no new folder | `followup` event |
@@ -62,8 +62,8 @@ Before changing code or docs:
 | `feature` · `Spec` | Invoke [spec-readiness](../spec-readiness/SKILL.md) → [readiness-eval](../readiness-eval/SKILL.md) (clean context) → `docs/plans/<id>/spec.md` | Human approves spec → `phase <id> Plan` + `mandate <id> --doc ...intent.md --doc ...spec.md` |
 | `feature` · `Plan` | Invoke [plan-readiness](../plan-readiness/SKILL.md) → [readiness-eval](../readiness-eval/SKILL.md) (clean context) → `docs/plans/<id>/plan.md` | Human approves plan → `phase <id> Executing` + `mandate <id> --doc ...intent.md --doc ...spec.md --doc ...plan.md --task ...` |
 | `feature` · `Executing` | Open worktree/branch (`branch`), execute authorized TASKs + inner-loop tests within Mandate (optional single-TASK `implementation-check --task`) | Commit `task` events with code → `phase <id> Verifying` |
-| `feature` · `Verifying` | Run [independent-test](../independent-test/SKILL.md) (test-only write boundary, records `verify --stage test`) → run pure read-only [implementation-check](../implementation-check/SKILL.md) (proves zero mutation via `--expect-fingerprint`, records `verify --stage check --blocker ... --drift-item ... --sync-phase`) | Fresh passing `verify --stage check` (`pass` / `pass-with-followups`) + human acceptance → `integrate` → `phase <id> Done` (`fail-rework` auto-loops back to `Executing` max 2 rounds; `fail-drift` / fuse escalates to human in `Blocked`) |
-| `fix` (starts `Executing`) or open `followup` | Skip readiness skills; implement with regression test; optionally run lightweight `implementation-check` & `verify` | Close `followup` or `integrate` + `phase <id> Done` (warns if unverified, does not block) |
+| `feature` · `Verifying` | Route by approved `verification_tier`: **`lite`** (no escalation signals) → pure read-only `lite-verifier` (`verify --stage check --tier lite`); **`standard` / `strict`** (or auto-escalated) → [independent-test](../independent-test/SKILL.md) (`verify --stage test`) → pure read-only [implementation-check](../implementation-check/SKILL.md) (`verify --stage check --tier ... --blocker ... --drift-item ... --sync-phase`; `strict` also requires [continuous-evals](../continuous-evals/SKILL.md) evidence) | Fresh passing `verify --stage check` (`pass` / `pass-with-followups`) + human acceptance → `integrate` → `phase <id> Done` (`fail-rework` auto-loops back to `Executing` max 2 rounds with test-lock active; `fail-drift` / fuse escalates to human in `Blocked`) |
+| `fix` (starts `Executing`) or open `followup` | Skip readiness skills; write failing reproduction test first (Red) and commit it (locked automatically by `pretool_guard.py`, or run `test-lock --lock`), then fix production code (Green); verify via `lite-verifier` / `implementation-check`; scaffold permanent eval via [continuous-evals](../continuous-evals/SKILL.md) when applicable | Close `followup` or `integrate` + `phase <id> Done` (warns if unverified or if `evals/` exists without linked eval case, does not block) |
 
 **Phase gate rules.**
 - For a `feature` Ticket still in `Intent`, `Spec`, or `Plan`, **do not create implementation branches/worktrees or edit production code**. Enter the phase's readiness skill, run independent `readiness-eval` before the human gate, and stop for explicit approval. Only skip a readiness stage when the user explicitly waives it — record the waiver with `decision` (or create the Ticket as `--kind fix`) before advancing to `Executing`.
@@ -73,12 +73,13 @@ Before changing code or docs:
 
 | Moment | Command |
 |---|---|
-| intent / spec / plan approved | `phase <id> Spec\|Plan\|Executing` and `mandate <id> --doc <path> ... [--task TASK-001 ...]` |
+| intent / spec / plan approved | `phase <id> Spec\|Plan\|Executing` and `mandate <id> --doc <path> ... [--task TASK-001 ...] [--tier lite\|standard\|strict]` |
+| Red repro test committed / human test-edit approval | `test-lock <id> --lock [--repro-test tests/test_bug.py]` / `test-lock <id> --unlock --reason "Human approved ..."` |
 | implementation worktree/branch opened | `branch <id> [--branch feat/x] --task TASK-00N ... --purpose "..."` (run inside the new worktree) |
 | TASK finished / blocked | `task <id> TASK-00N --status Done\|Blocked\|InProgress\|Dropped [--commit sha] [--note ...]` |
 | follow-up opened / closed | `followup <id> --open "..."` / `followup <id> --close FU-00N [--note ...]` |
 | durable decision | `decision <id> "..."` |
-| implementation verified | `verify <id> --verdict pass\|pass-with-followups\|fail-rework\|fail-drift [--stage check\|test] [--scope full\|task\|fix] [--task TASK-NNN] [--evaluator-mode isolated-subagent\|standalone-session\|self-check-fallback] [--commit sha] [--report .codex/tickets/reviews/...] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-NNN] [--sync-phase] [--session <sid>] [--note "..."]` |
+| implementation verified | `verify <id> --verdict pass\|pass-with-followups\|fail-rework\|fail-drift [--stage check\|test] [--scope full\|task\|fix] [--tier lite\|standard\|strict] [--task TASK-NNN] [--evaluator-mode isolated-subagent\|standalone-session\|self-check-fallback] [--commit sha] [--report .codex/tickets/reviews/...] [--eval-case evals/...] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-NNN] [--sync-phase] [--session <sid>] [--note "..."]` |
 | branch merged | `integrate <id> --branch feat/x [--into main]` on the target branch (`--force` after squash merges) |
 | acceptance / release | `phase <id> Verifying`, then `phase <id> Done` (rejects open tasks/follow-ups and unverified/stale `feature` tickets unless `--force`; warns on unverified `fix` tickets) |
 

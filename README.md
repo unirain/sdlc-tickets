@@ -2,6 +2,8 @@
 
 面向 **Antigravity** 与 **Codex** 与 **Claude Code** 的端到端 **SDLC 研发流程插件**：用长期存在的 **Ticket 账本** 替代一次性 session 快照，让需求与修复在多 session、多 Git worktree、并行分支、合入主干与上下文压缩之间保持连续；内置 `Intent → Spec → Plan` 三阶段独立冷上下文评测与人工门禁、6 层测试边界与 UI 视觉闭环、`lite / standard / strict` 三级验证与防降级升级、实时 `PreToolUse` 写边界与 `fix`/返工测试文件锁、Continuous Evals CI 门禁与事故沉淀飞轮、规范化原子提交以及研发可视化看板。
 
+> **设计渊源与工程化定位**：本项目是 Anthropic [The AI-native SDLC playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook) 的**跨运行时工程化落地实践**。我们将该 Playbook 提出的契约化工件流转（`intent.md → spec.md → plan.md`）、`Skills`（制度知识）+ `Hooks`（确定性护栏）双层治理、独立上下文验证、缺陷先行锁测试、UI 视觉闭环与 Continuous Evals CI 等方法论，固化为跨 **Antigravity / Codex / Claude Code** 开箱即用的可执行工作流；并进一步补齐了 Playbook 留白的**跨 Session / 多 Worktree 无冲突 Ticket 事件账本**、**SHA-256 Mandate 防偏离审计**与**按风险分级（`lite / standard / strict`）的验收闭环**。
+
 ## 解决什么问题
 
 在 AI 辅助的 `intent → spec → plan → task` 研发流程里，session 会越开越多。如果按 session 记任务状态，很容易出现：
@@ -30,6 +32,19 @@
               │                     └── pass / pass-with-followups ──(人工验收)──▶ integrate ──▶ Done
               └─ fix：    Executing（Red 新建复现测试→commit 自动锁测试→Green 修复）──▶ lite-verifier / implementation-check ──▶ Done（可选沉淀永久 evals/*.json）
 ```
+
+## 与《The AI-native SDLC playbook》的工程化映射
+
+[The AI-native SDLC playbook](https://claude.com/resources/articles/the-ai-native-sdlc-playbook) 指出了 AI 编程时代的核心矛盾：**写代码不再是瓶颈，围绕代码的传统串行交接、人工逐行审查与静态门禁才是瓶颈**。`sdlc-tickets` 将其中的关键 Play 从“团队流程规范”转化为确定性的脚本、Hook 与账本机制，并在多会话协同层做了工程增强：
+
+| Playbook 核心理念（Stages 1–6） | `sdlc-tickets` 的工程化落地与增强 |
+|---|---|
+| **Plan & Design：以版本化 Markdown 工件替代口头/工单传话**（`intent.md → spec.md`，把审查重心前移到意图与规格） | `intent-readiness` / `spec-readiness` 工作坊 + 独立冷上下文 `readiness-eval`（禁止作者自评、校准分数门槛、5-Nit 上限）+ 人工批准后写入 `mandate` 事件并绑定文档 SHA-256。 |
+| **Build：Plan Mode 先行与计划同步**（先定 `plan.md` 再编码，实施偏离须同步更新契约） | `plan-readiness` 拆解并行 lane、6 层测试边界与风险分级；验收时 `implementation-check` 逐项核对代码与 `Intent/Spec/Plan`、`DEC-*`，偏离即触发 `fail-drift` 熔断交人工裁决。 |
+| **Build：Skills 承载制度知识 + Hooks 充当确定性护栏**（Advisory 引导 + Deterministic 硬拦截） | 11 个标准化 `SKILL.md` 与 `rules/AGENTS.md` 统一跨端行为；默认挂载 `PreToolUse`（`pretool_guard.py`）与 `check_implementation.py`，确定性拦截越界写入、受保护路径修改与角色越权。 |
+| **Build：并行 Worktree 会话与独立 Subagents**（Playbook 中并行会话彼此隔离，仅靠人脑串联） | 内置 4 个最小权限隔离角色（`readiness-evaluator` / `lite-verifier` / `independent-tester` / `implementation-checker`）；新增**追加式 `ticket-events/*.json` 账本 + 主 worktree 共享交接层**，彻底解决多 worktree 合并冲突与压缩丢线。 |
+| **Test：内环自检、UI 视觉闭环、Bug 复现锁测试与独立上下文验收** | Builder 内环单测 + UI 2–3 轮截图对比闭环；`fix` 强制先提交失败复现测试（Red）并由 `test-lock` / Hook 锁死测试文件防止改弱断言（Green & 返工）；外环按 `lite / standard / strict` 分级路由独立验收与防降级自动升级。 |
+| **Test & Maintain：Continuous Evals in CI 与事故回流闭环**（配置变更回归门禁，线上故障沉淀为永久 Eval） | `continuous-evals`（`run_evals.py` + `agent-evals.yml`）在 `AGENTS.md` / `CLAUDE.md` / `skills/` / `hooks/` 变更时自动跑回归门禁；支持 `--scaffold-from-ticket` 将 `fix` / 事故单一键转化为永久 `evals/*.json`。 |
 
 ## 插件包含内容
 

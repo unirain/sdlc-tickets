@@ -9,7 +9,7 @@ Plan the smallest safe restoration of approved behavior while keeping cause evid
 3. write a failing regression test/eval first and verify it fails for the exact root-cause symptom (do not weaken the test while implementing the fix);
 4. verify root cause or define a bounded investigation task;
 5. implement the smallest safe correction within approved architecture;
-6. run focused, neighboring regression, and smoke checks (plus outer-loop `independent-test` / `implementation-check` before completion);
+6. run focused, neighboring regression, and smoke checks (verified via `lite-verifier` for routine `tier=lite` fixes, or `independent-test` → `implementation-check` when escalated to `standard`/`strict`);
 7. detect and remediate affected data or external effects;
 8. roll out, observe, and roll back when gates fail.
 

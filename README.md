@@ -46,8 +46,9 @@
 | `skills/intent-readiness/` | 意图访谈、结构化校验、独立冷上下文评测与人工批准门禁（产出 `intent.md`）。 |
 | `skills/spec-readiness/` | 技术规格工作坊、一致性校验、独立冷上下文评测与人工批准门禁（产出 `spec.md`）。 |
 | `skills/plan-readiness/` | 依赖拆解、并行 lane、6 层测试边界 + UI 视觉闭环 + 三级验证分级规划、独立冷上下文评测与人工批准门禁（产出 `plan.md` 与 `plans/tasks/*.md`）。 |
-| `skills/readiness-eval/` | 独立冷上下文阶段评审 skill（支持 `context: fork` 与只读子 Agent）：禁止作者自评，绑定文档 SHA-256，5-Nit 上限，显式声明未检查项，本地落盘报告。 |
-| `skills/independent-test/` | 外环独立黑盒测试 skill（干净上下文、仅允许写测试目录、严禁改生产代码）：审计 Builder 单测并独立编写/执行 Functional / Integration / Smoke / E2E / Regression 与 UI 视觉验收。 |
+| `skills/readiness-eval/` | 独立冷上下文阶段评审 skill（支持 `context: fork` 与只读子 Agent）：禁止作者自评，绑定文档 SHA-256，与 `3=Sufficient` 对齐的 `75/80` 校准门槛与分数等级展示、目标文档语言自适应、Round 2 增量复核、5-Nit 上限，显式声明未检查项，本地落盘报告。 |
+| `skills/lite-verifier/` | 面向常规 `fix`、`followup` 与单模块低风险 `tier=lite` 需求的快速纯只读验证 skill（Antigravity / Codex / Claude Code 三端一等可用）：执行 `check_implementation.py` 防降级检测、实测改动主路径 + 2 个邻近流、跑受影响单测与轻量审计，默认跳过重型 `independent-test`（仅高风险触发自动升级）。 |
+| `skills/independent-test/` | 外环独立黑盒测试 skill（仅用于 `tier=standard/strict` 或自动升级/显式指定，干净上下文、仅允许写测试目录、严禁改生产代码）：审计 Builder 单测并独立编写/执行 Functional / Integration / Smoke / E2E / Regression 与 UI 视觉验收（`fix` 升级场景限定窄作用域）。 |
 | `skills/implementation-check/` | 纯只读实现与设计偏离审计 skill（含确定性前置/边界/UI/分级自动升级脚本 `scripts/check_implementation.py` 与默认挂载的 `PreToolUse` 写边界+测试锁拦截脚本 `scripts/pretool_guard.py`）：校验 Mandate SHA-256、write-set/受保护面、防删弱测试、只读工作树指纹、全量 Spec/Plan ID 与 `DEC-*` 设计思路一致性，记录结构化 `tickets.py verify`（支持自动返工闭环、2 轮熔断与偏离升级）。 |
 | `skills/continuous-evals/` | Continuous Evals 持续评测与 CI 门禁 skill（含零依赖沙箱隔离运行器 `scripts/run_evals.py`、业务模板 `assets/` 及 `--scaffold-from-ticket` 事故转永久 Eval 脚手架），针对 `CLAUDE.md`/`AGENTS.md`/`skills/`/`hooks/` 与模型变更做持续回归门禁。 |
 | `skills/commit-code-changes/` | 原子化本地 Git 提交，将新产生的 Ticket 事件文件与对应代码/文档放在同一个 commit。 |
@@ -81,10 +82,10 @@ git clone https://github.com/unirain/sdlc-tickets.git
 Codex 自动从 `.agents/skills/`（项目级）或 `~/.agents/skills/`（全局）发现 skill，并从 `.codex/hooks.json` / `~/.codex/hooks.json` 加载生命周期 Hook：
 
 ```bash
-# 安装到指定项目（推荐）：10 个 skill 写入 <repo>/.agents/skills/，并合并 <repo>/.codex/hooks.json（含默认 PreToolUse 护栏）
+# 安装到指定项目（推荐）：11 个 skill 写入 <repo>/.agents/skills/，并合并 <repo>/.codex/hooks.json（含默认 PreToolUse 护栏）
 ./sdlc-tickets/scripts/install.sh --codex --project /path/to/your-repo
 
-# 全局安装：10 个 skill 写入 ~/.agents/skills/，并合并 ~/.codex/hooks.json（保留已有其他 skill 与 Hook）
+# 全局安装：11 个 skill 写入 ~/.agents/skills/，并合并 ~/.codex/hooks.json（保留已有其他 skill 与 Hook）
 ./sdlc-tickets/scripts/install.sh --codex --global
 
 # 如仅需安装 skill、不写入 hooks.json，可附加 --no-hooks；如仅跳过 PreToolUse 护栏，可附加 --no-guard
@@ -96,7 +97,7 @@ Codex 自动从 `.agents/skills/`（项目级）或 `~/.agents/skills/`（全局
 
 ### 2. Antigravity（`--agy`）
 
-Antigravity 自动发现并启用工作区 `.agents/plugins/` 或全局 `~/.gemini/config/plugins/` 下的插件包（含 10 个 skill、4 个独立角色定义、规则和 `SessionStart` Hook）：
+Antigravity 自动发现并启用工作区 `.agents/plugins/` 或全局 `~/.gemini/config/plugins/` 下的插件包（含 11 个 skill、4 个独立角色定义、规则和 `SessionStart` Hook）：
 
 ```bash
 # 安装到指定项目：<repo>/.agents/plugins/sdlc-tickets/
@@ -120,7 +121,7 @@ Antigravity 自动发现并启用工作区 `.agents/plugins/` 或全局 `~/.gemi
 
 ### 3. Claude Code
 
-仓库根目录已包含 Claude Code 原生清单（`.claude-plugin/`、`agents/` 与 `hooks/hooks.json`），安装后自动注册 10 个 skill、4 个独立只读/测试子 Agent 与 3 个 Hook（`SessionStart`、`PreCompact`、`PreToolUse`）。注意 `install.sh --agy` / `--codex` 不会注册 Claude Code 插件——Claude Code 只从市场、`--plugin-dir`（如 `claude --plugin-dir .agents/plugins/sdlc-tickets`）或 `~/.claude/skills` 加载。
+仓库根目录已包含 Claude Code 原生清单（`.claude-plugin/`、`agents/` 与 `hooks/hooks.json`），安装后自动注册 11 个 skill、4 个独立只读/测试子 Agent 与 3 个 Hook（`SessionStart`、`PreCompact`、`PreToolUse`）。注意 `install.sh --agy` / `--codex` 不会注册 Claude Code 插件——Claude Code 只从市场、`--plugin-dir`（如 `claude --plugin-dir .agents/plugins/sdlc-tickets`）或 `~/.claude/skills` 加载。
 
 #### 安装
 
@@ -166,7 +167,7 @@ claude --plugin-dir /path/to/sdlc-tickets
 python3 ~/.claude/plugins/cache/unirain/sdlc-tickets/0.1.0/skills/manage-tickets/scripts/tickets.py attach checkin-flow --session <session-id>
 ```
 
-3. **按阶段门禁与独立验收推进。** `feature` Ticket 依次走 `intent-readiness` → `spec-readiness` → `plan-readiness`（每阶段人工批准前必须先经过干净上下文的 `readiness-eval`，禁止作者自评），实施完成后进入 `Verifying` 依次走 `independent-test`（仅写测试目录的外环黑盒测试）→ `implementation-check`（纯只读三通道防偏离审计 + `verify` 事件）；`fix` 直接从 `Executing` 开始，按需走轻量 check。9 个 skill 均可显式调用（Claude Code 中带插件前缀）：
+3. **按阶段门禁与独立验收推进。** `feature` Ticket 依次走 `intent-readiness` → `spec-readiness` → `plan-readiness`（每阶段人工批准前必须先经过干净上下文的 `readiness-eval`，禁止作者自评），实施完成后进入 `Verifying` 按 `verification_tier` 路由：`tier=lite`（常规 `fix` / 单模块低风险变更）走快速纯只读 `lite-verifier`（跳过 `independent-test`）；`tier=standard/strict`（或自动升级）走 `independent-test`（仅写测试目录的外环黑盒测试）→ `implementation-check`（纯只读防偏离审计，可复用同 commit 新鲜通过的测试证据）。11 个 skill 均可显式调用（Claude Code 中带插件前缀）：
 
 | Skill | 调用 | 用途 |
 |---|---|---|
@@ -174,8 +175,9 @@ python3 ~/.claude/plugins/cache/unirain/sdlc-tickets/0.1.0/skills/manage-tickets
 | `intent-readiness` | `/sdlc-tickets:intent-readiness` | 意图访谈、独立评测与人工批准（产出 `intent.md`） |
 | `spec-readiness` | `/sdlc-tickets:spec-readiness` | 技术规格工作坊、独立评测与人工批准（产出 `spec.md`） |
 | `plan-readiness` | `/sdlc-tickets:plan-readiness` | 依赖拆解、并行 lane、6 层测试边界与独立评测（产出 `plan.md`） |
-| `readiness-eval` | `/sdlc-tickets:readiness-eval` | 独立冷上下文评审 `intent/spec/plan`（防作者自评） |
-| `independent-test` | `/sdlc-tickets:independent-test` | 外环独立黑盒测试与 UI 视觉验收（仅写测试目录，不改生产代码） |
+| `readiness-eval` | `/sdlc-tickets:readiness-eval` | 独立冷上下文评审 `intent/spec/plan`（目标语言一致、含最终分数与等级） |
+| `lite-verifier` | `/sdlc-tickets:lite-verifier` | 小 bug (`fix`) 与 `tier=lite` 快速纯只读验证（默认跳过 `independent-test`） |
+| `independent-test` | `/sdlc-tickets:independent-test` | `standard/strict` 外环独立黑盒测试与 UI 视觉验收（仅写测试目录，不改生产代码） |
 | `implementation-check` | `/sdlc-tickets:implementation-check` | 纯只读代码实证、分级防降级与 Intent/Spec/Plan 设计偏离审计 |
 | `continuous-evals` | `/sdlc-tickets:continuous-evals` | Agent 配置/规则/Hook 持续评测门禁与事故转永久 Eval 脚手架 |
 | `commit-code-changes` | `/sdlc-tickets:commit-code-changes` | 原子提交，Ticket 事件随代码同一 commit |

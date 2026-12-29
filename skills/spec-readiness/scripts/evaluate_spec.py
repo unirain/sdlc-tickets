@@ -115,10 +115,75 @@ REQUIRED_FAMILIES = {
     "bug": {"FR", "AC"},
 }
 
-PLACEHOLDERS = [r"\[[^\]\n]+\](?!\()", r"\bTBD\b", r"\bTODO\b", r"\bFIXME\b", r"<[^>]+>"]
+KNOWN_BRACKET_TAGS = {
+    "observed", "reported", "proposed", "assumed", "verified", "inferred",
+    "blocker", "important", "nit", "pass", "fail", "ok", "yes", "no", "n/a",
+    "done", "open", "closed", "pending", "approved", "draft", "info", "warn",
+    "warning", "error", "note", "tip", "optional", "required",
+    "已观察", "已验证", "待验证", "假设", "提案", "阻塞", "重要", "建议",
+}
+EXPLICIT_MARKER_RE = re.compile(r"\b(?:TBD|TODO|FIXME|PLACEHOLDER)\b|待补充|待定", re.I)
+ANGLE_PLACEHOLDER_RE = re.compile(
+    r"<\s*(?:TBD|TODO|FIXME|PLACEHOLDER|insert\b[^>]*|fill\b[^>]*|your\b[^>]*)\s*>",
+    re.I,
+)
+BRACKET_SPAN_RE = re.compile(r"(?<!\w)\[([^\]\n]+)\](?!\s*[\(\[:])")
 ID_PATTERN = re.compile(r"\b(FR|BR|DR|IR|SEC|NFR|AI|OBS|AC|DEC)-(\d{3})\b")
 DEFINITION_PATTERN = re.compile(r"^\s*-\s*`?((?:FR|BR|DR|IR|SEC|NFR|AI|OBS|AC)-\d{3})`?\s*(?::|verifies\b)", re.M)
 DECISION_ROW_PATTERN = re.compile(r"^\|\s*`?(DEC-\d{3})`?\s*\|", re.M)
+
+
+def strip_markdown_code_and_links(line: str) -> str:
+    cleaned = re.sub(r"`[^`]*`", "CODE", line)
+    cleaned = re.sub(r"!?\[[^\]\n]*\]\([^)\n]*\)", "", cleaned)
+    cleaned = re.sub(r"!?\[[^\]\n]*\]\[[^\]\n]*\]", "", cleaned)
+    cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s*", "- ", cleaned)
+    return cleaned
+
+
+def is_placeholder_bracket(inner: str) -> bool:
+    text = inner.strip()
+    if not text:
+        return False
+    if text.lower() in KNOWN_BRACKET_TAGS:
+        return False
+    if re.fullmatch(r"[\d\s,.:-]+", text):
+        return False
+    if re.fullmatch(r"""(?:['"][^'"]*['"]\s*,?\s*)+""", text):
+        return False
+    if re.fullmatch(r"[a-zA-Z0-9_^\\-]+-[a-zA-Z0-9_\\-]+", text):
+        return False
+    return True
+
+
+def line_has_unresolved_marker(line: str) -> bool:
+    cleaned = strip_markdown_code_and_links(line)
+    if EXPLICIT_MARKER_RE.search(cleaned) or ANGLE_PLACEHOLDER_RE.search(cleaned):
+        return True
+    return any(is_placeholder_bracket(m.group(1)) for m in BRACKET_SPAN_RE.finditer(cleaned))
+
+
+def find_unresolved_markers(text: str) -> list[dict[str, object]]:
+    unresolved: list[dict[str, object]] = []
+    in_fence = False
+    fence_char = ""
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = marker
+            elif marker == fence_char:
+                in_fence = False
+                fence_char = ""
+            continue
+        if in_fence:
+            continue
+        if line_has_unresolved_marker(line):
+            unresolved.append({"line": number, "text": line.strip()[:160]})
+    return unresolved
 
 
 def sections(text: str) -> dict[str, str]:
@@ -156,11 +221,7 @@ def main() -> int:
     required = REQUIRED_HEADINGS[work_type]
     missing_headings = [heading for heading in required if heading not in parsed]
     empty_headings = [heading for heading in required if heading in parsed and not parsed[heading].strip()]
-
-    unresolved = []
-    for number, line in enumerate(text.splitlines(), start=1):
-        if any(re.search(pattern, line, re.I) for pattern in PLACEHOLDERS):
-            unresolved.append({"line": number, "text": line.strip()[:160]})
+    unresolved = find_unresolved_markers(text)
 
     definitions = DEFINITION_PATTERN.findall(text) + DECISION_ROW_PATTERN.findall(text)
     counts = collections.Counter(definitions)
@@ -169,7 +230,7 @@ def main() -> int:
     missing_families = sorted(REQUIRED_FAMILIES[work_type] - present_families)
 
     intent_match = re.search(r"^Intent:\s*(.+?)\s*$", text, re.I | re.M)
-    intent_reference_present = bool(intent_match and not any(re.search(p, intent_match.group(1), re.I) for p in PLACEHOLDERS))
+    intent_reference_present = bool(intent_match and not line_has_unresolved_marker(intent_match.group(1)))
     approval = parsed.get("Human Approval", "")
     decision_approved = bool(re.search(r"Decision:\s*Approved\b", approval, re.I))
     evidence_match = re.search(r"^\s*-?\s*Approval evidence:\s*(.*?)\s*$", approval, re.I | re.M)

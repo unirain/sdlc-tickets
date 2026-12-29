@@ -21,23 +21,23 @@ Score applicable dimensions from 0 to 4:
 | Non-functional, operations, rollout, and cost | 10 | When applicable |
 | Acceptance, tests, evals, and traceability | 15 | Yes |
 
-When a dimension is genuinely inapplicable, redistribute its weight proportionally across applicable dimensions. Do not label a difficult unknown inapplicable to raise the score.
+When a dimension is genuinely inapplicable, redistribute its weight proportionally across applicable dimensions. Do not label a difficult unknown inapplicable to raise the score. Calculate weighted score as `weight × score / 4` (all-3s = `75/100`; bands: `90–100 = Strong`, `75–89 = Sufficient`, `< 75 = Below threshold`).
 
 ## Gate states
 
 ### NOT READY
 
-Use when the normalized score is below 85, an applicable critical dimension is below 3, a contradiction remains, or a blocking decision is unapproved.
+Use when the normalized score is below 75, an applicable critical dimension is below 3, a contradiction remains, or a blocking decision is unapproved.
 
 ### READY FOR HUMAN REVIEW
 
 Use only when:
 
-- score is at least 85/100;
+- score is at least 75/100 (`75–89 = Sufficient`, `90–100 = Strong`);
 - every applicable critical dimension scores at least 3/4;
 - all mandatory requirements are testable;
 - each critical requirement has acceptance or evaluation evidence;
-- no blocker remains in scope, behavior, tenancy, data, permissions, security, architecture, AI action control, or rollout safety;
+- no `[BLOCKER]` remains in scope, behavior, tenancy, data, permissions, security, architecture, AI action control, or rollout safety;
 - decisions are marked inherited, approved, proposed, rejected, or deferred accurately.
 
 ### APPROVED — READY FOR PLAN
@@ -67,7 +67,7 @@ A decision is blocking when different reasonable answers change any of:
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
 - Review round: [1/2 | 2/2 | manual]
 - Local report: [.codex/tickets/reviews/<ticket>-spec-<sha8>.md or none]
-- Score: [0–100]
+- Score: [0–100] / 100 ([Strong | Sufficient | Below threshold] · threshold: 75)
 - Findings: [BLOCKER/IMPORTANT/NIT with section/ID citations; max 5 nits]
 - Critical gaps: [none or list]
 - Proposed decisions awaiting approval: [none or list]

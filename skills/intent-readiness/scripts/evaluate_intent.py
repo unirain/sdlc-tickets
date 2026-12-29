@@ -76,13 +76,72 @@ REQUIRED = {
     ],
 }
 
-PLACEHOLDER_PATTERNS = [
-    r"\[[^\]]+\]",
-    r"\bTBD\b",
-    r"\bTODO\b",
-    r"\bFIXME\b",
-    r"<[^>]+>",
-]
+KNOWN_BRACKET_TAGS = {
+    "observed", "reported", "proposed", "assumed", "verified", "inferred",
+    "blocker", "important", "nit", "pass", "fail", "ok", "yes", "no", "n/a",
+    "done", "open", "closed", "pending", "approved", "draft", "info", "warn",
+    "warning", "error", "note", "tip", "optional", "required",
+    "已观察", "已验证", "待验证", "假设", "提案", "阻塞", "重要", "建议",
+}
+EXPLICIT_MARKER_RE = re.compile(r"\b(?:TBD|TODO|FIXME|PLACEHOLDER)\b|待补充|待定", re.I)
+ANGLE_PLACEHOLDER_RE = re.compile(
+    r"<\s*(?:TBD|TODO|FIXME|PLACEHOLDER|insert\b[^>]*|fill\b[^>]*|your\b[^>]*)\s*>",
+    re.I,
+)
+BRACKET_SPAN_RE = re.compile(r"(?<!\w)\[([^\]\n]+)\](?!\s*[\(\[:])")
+
+
+def strip_markdown_code_and_links(line: str) -> str:
+    cleaned = re.sub(r"`[^`]*`", "CODE", line)
+    cleaned = re.sub(r"!?\[[^\]\n]*\]\([^)\n]*\)", "", cleaned)
+    cleaned = re.sub(r"!?\[[^\]\n]*\]\[[^\]\n]*\]", "", cleaned)
+    cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s*", "- ", cleaned)
+    return cleaned
+
+
+def is_placeholder_bracket(inner: str) -> bool:
+    text = inner.strip()
+    if not text:
+        return False
+    if text.lower() in KNOWN_BRACKET_TAGS:
+        return False
+    if re.fullmatch(r"[\d\s,.:-]+", text):
+        return False
+    if re.fullmatch(r"""(?:['"][^'"]*['"]\s*,?\s*)+""", text):
+        return False
+    if re.fullmatch(r"[a-zA-Z0-9_^\\-]+-[a-zA-Z0-9_\\-]+", text):
+        return False
+    return True
+
+
+def line_has_unresolved_marker(line: str) -> bool:
+    cleaned = strip_markdown_code_and_links(line)
+    if EXPLICIT_MARKER_RE.search(cleaned) or ANGLE_PLACEHOLDER_RE.search(cleaned):
+        return True
+    return any(is_placeholder_bracket(m.group(1)) for m in BRACKET_SPAN_RE.finditer(cleaned))
+
+
+def find_unresolved_markers(text: str) -> list[dict[str, object]]:
+    unresolved: list[dict[str, object]] = []
+    in_fence = False
+    fence_char = ""
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = marker
+            elif marker == fence_char:
+                in_fence = False
+                fence_char = ""
+            continue
+        if in_fence:
+            continue
+        if line_has_unresolved_marker(line):
+            unresolved.append({"line": line_number, "text": line.strip()[:160]})
+    return unresolved
 
 
 def parse_sections(text: str) -> dict[str, str]:
@@ -109,7 +168,14 @@ def meaningful(content: str) -> bool:
     stripped = re.sub(r"[-*#:\s]", "", content)
     if not stripped:
         return False
-    return not any(re.fullmatch(pattern, content.strip(), re.I | re.S) for pattern in PLACEHOLDER_PATTERNS)
+    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+    if len(lines) == 1 and re.fullmatch(
+        r"(?:[-*]\s+)?(?:\[[^\]\n]+\]|TBD|TODO|FIXME|PLACEHOLDER|待补充|待定)",
+        lines[0],
+        re.I,
+    ):
+        return False
+    return True
 
 
 def main() -> int:
@@ -130,11 +196,7 @@ def main() -> int:
     required = REQUIRED[work_type]
     missing = [heading for heading in required if heading not in sections]
     empty = [heading for heading in required if heading in sections and not meaningful(sections[heading])]
-
-    unresolved = []
-    for line_number, line in enumerate(text.splitlines(), start=1):
-        if any(re.search(pattern, line, re.I) for pattern in PLACEHOLDER_PATTERNS):
-            unresolved.append({"line": line_number, "text": line.strip()[:160]})
+    unresolved = find_unresolved_markers(text)
 
     approval = sections.get("Human Approval", "")
     approval_pending = not bool(re.search(r"Decision:\s*Approved\b", approval, re.I))

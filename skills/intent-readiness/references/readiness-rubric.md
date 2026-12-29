@@ -22,21 +22,21 @@ Score each dimension from 0 to 4:
 | Risks and failure consequences | 5 | When applicable |
 | Type-specific evidence | 10 | Yes |
 
-Calculate each contribution as `weight × score / 4`. Round the total to a whole number.
+Calculate each contribution as `weight × score / 4`. Round the total to a whole number. Because `3 — Sufficient` across all dimensions equals `75/100`, quality bands are: `90–100 = Strong`, `75–89 = Sufficient`, `< 75 = Below threshold`.
 
 ## Gate states
 
 ### NOT READY
 
-Use when the score is below 85, a critical dimension is below 3, or a blocking unknown remains.
+Use when the score is below 75, a critical dimension is below 3, or a blocking unknown remains.
 
 ### READY FOR HUMAN APPROVAL
 
 Use when:
 
-- total score is at least 85;
+- total score is at least 75 (`75–89 = Sufficient`, `90–100 = Strong`);
 - every applicable critical dimension is at least 3;
-- no blocking unknown could change scope, acceptance, security, compliance, permissions, or data handling;
+- no unresolved `[BLOCKER]` unknown could change scope, acceptance, security, compliance, permissions, or data handling;
 - type-specific minimum evidence is present.
 
 ### APPROVED — READY FOR SPEC
@@ -73,7 +73,7 @@ The human may resolve it, narrow scope to remove it, explicitly accept the risk,
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
 - Review round: [1/2 | 2/2 | manual]
 - Local report: [.codex/tickets/reviews/<ticket>-intent-<sha8>.md or none]
-- Score: [0–100]
+- Score: [0–100] / 100 ([Strong | Sufficient | Below threshold] · threshold: 75)
 - Findings: [BLOCKER/IMPORTANT/NIT with section citations; max 5 nits]
 - Critical gaps: [none or concise list]
 - Assumptions requiring validation: [list]

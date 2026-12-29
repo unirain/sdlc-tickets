@@ -22,19 +22,19 @@ Score each applicable dimension from 0 to 4:
 | Security, data, migrations, operations, rollout, and recovery | 10 | When applicable |
 | Risks, assumptions, handoffs, and human controls | 5 | Yes |
 
-Normalize across applicable dimensions. Never label a difficult concern inapplicable to raise the score.
+Normalize across applicable dimensions using `weight × score / 4` (all-3s = `75/100`; bands: `90–100 = Strong`, `80–89 = Sufficient`, `< 80 = Below threshold`). Never label a difficult concern inapplicable to raise the score.
 
 ## Gate states
 
 ### NOT READY
 
-Use when the score is below 90, a critical dimension is below 3, input is unapproved, repository grounding is required but absent, a dependency cycle or unsafe conflict exists, or a blocking decision/owner/evidence is missing.
+Use when the score is below 80, a critical dimension is below 3, input is unapproved, repository grounding is required but absent, a dependency cycle or unsafe conflict exists, or a blocking decision/owner/evidence is missing.
 
 ### READY FOR HUMAN REVIEW
 
 Use only when:
 
-- score is at least 90/100;
+- score is at least 80/100 (`80–89 = Sufficient`, `90–100 = Strong`);
 - every critical dimension scores at least 3/4;
 - specification requirements map to work and verification;
 - dependencies and cycles are resolved;
@@ -59,7 +59,7 @@ Use only after explicit human approval of the exact plan version, specification 
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
 - Review round: [1/2 | 2/2 | manual]
 - Local report: [.codex/tickets/reviews/<ticket>-plan-<sha8>.md or none]
-- Score: [0–100]
+- Score: [0–100] / 100 ([Strong | Sufficient | Below threshold] · threshold: 80)
 - Findings: [BLOCKER/IMPORTANT/NIT with file/ID citations; max 5 nits]
 - Critical path: [summary]
 - Effective concurrency and bottleneck: [lanes and limiting factor]

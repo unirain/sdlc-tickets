@@ -71,15 +71,37 @@ TASK_FIELDS = [
     "Integration target/owner", "Human checkpoint",
 ]
 
+LITE_TASK_FIELDS = [
+    "ID", "Status", "Parent", "Requirements", "Depends on",
+    "Base revision", "Expected write set", "Protected files/surfaces",
+]
+
 TASK_HEADINGS = [
     "Objective", "Execution Context", "Implementation Boundary", "Planned Steps",
     "Tests and Evals", "Completion Evidence", "Stop Conditions",
     "Risks and Escalation", "Required Handoff",
 ]
 
+LITE_TASK_HEADINGS = [
+    "Objective", "Implementation Boundary", "Planned Steps",
+    "Tests and Evals", "Completion Evidence",
+]
+
 WORK_ID = r"(?:PHASE|EN|EP|FEAT|IMPR|BUG|TASK|GATE)-\d{3}"
 WORK_ID_RE = re.compile(rf"\b({WORK_ID})\b")
-PLACEHOLDERS = [r"\[[^\]\n]+\](?!\()", r"\bTBD\b", r"\bTODO\b", r"\bFIXME\b", r"<[^>]+>"]
+KNOWN_BRACKET_TAGS = {
+    "observed", "reported", "proposed", "assumed", "verified", "inferred",
+    "blocker", "important", "nit", "pass", "fail", "ok", "yes", "no", "n/a",
+    "done", "open", "closed", "pending", "approved", "draft", "info", "warn",
+    "warning", "error", "note", "tip", "optional", "required",
+    "已观察", "已验证", "待验证", "假设", "提案", "阻塞", "重要", "建议",
+}
+EXPLICIT_MARKER_RE = re.compile(r"\b(?:TBD|TODO|FIXME|PLACEHOLDER)\b|待补充|待定", re.I)
+ANGLE_PLACEHOLDER_RE = re.compile(
+    r"<\s*(?:TBD|TODO|FIXME|PLACEHOLDER|insert\b[^>]*|fill\b[^>]*|your\b[^>]*)\s*>",
+    re.I,
+)
+BRACKET_SPAN_RE = re.compile(r"(?<!\w)\[([^\]\n]+)\](?!\s*[\(\[:])")
 TEST_SECTION_BY_TYPE = {
     "project": "Quality and Evidence",
     "feature": "Tests, Evals, and Evidence",
@@ -120,8 +142,61 @@ def field(text: str, name: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def strip_markdown_code_and_links(line: str) -> str:
+    cleaned = re.sub(r"`[^`]*`", "CODE", line)
+    cleaned = re.sub(r"!?\[[^\]\n]*\]\([^)\n]*\)", "", cleaned)
+    cleaned = re.sub(r"!?\[[^\]\n]*\]\[[^\]\n]*\]", "", cleaned)
+    cleaned = re.sub(r"^\s*(?:[-*+]|\d+\.)\s+\[[ xX]\]\s*", "- ", cleaned)
+    return cleaned
+
+
+def is_placeholder_bracket(inner: str) -> bool:
+    text = inner.strip()
+    if not text:
+        return False
+    if text.lower() in KNOWN_BRACKET_TAGS:
+        return False
+    if re.fullmatch(r"[\d\s,.:-]+", text):
+        return False
+    if re.fullmatch(r"""(?:['"][^'"]*['"]\s*,?\s*)+""", text):
+        return False
+    if re.fullmatch(r"[a-zA-Z0-9_^\\-]+-[a-zA-Z0-9_\\-]+", text):
+        return False
+    return True
+
+
+def line_has_unresolved_marker(line: str) -> bool:
+    cleaned = strip_markdown_code_and_links(line)
+    if EXPLICIT_MARKER_RE.search(cleaned) or ANGLE_PLACEHOLDER_RE.search(cleaned):
+        return True
+    return any(is_placeholder_bracket(m.group(1)) for m in BRACKET_SPAN_RE.finditer(cleaned))
+
+
+def find_unresolved_markers(path: Path, text: str) -> list[dict[str, object]]:
+    found: list[dict[str, object]] = []
+    in_fence = False
+    fence_char = ""
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fence_match:
+            marker = fence_match.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = marker
+            elif marker == fence_char:
+                in_fence = False
+                fence_char = ""
+            continue
+        if in_fence:
+            continue
+        if line_has_unresolved_marker(line):
+            found.append({"file": str(path), "line": number, "text": line.strip()[:160]})
+    return found
+
+
 def substantive(value: str) -> bool:
-    return bool(value) and not any(re.search(pattern, value, re.I) for pattern in PLACEHOLDERS)
+    return bool(value) and not line_has_unresolved_marker(value)
 
 
 def detect_type(text: str) -> str | None:
@@ -214,6 +289,18 @@ def main() -> int:
     missing_headings = [heading for heading in HEADINGS[work_type] if heading not in master_sections]
     empty_headings = [heading for heading in HEADINGS[work_type] if heading in master_sections and not master_sections[heading].strip()]
 
+    raw_tier = field(master_text, "Verification tier")
+    invalid_verification_tier = False
+    verification_tier = "standard"
+    if raw_tier:
+        cleaned_tier = raw_tier.strip().lower()
+        if cleaned_tier in {"lite", "standard", "strict"}:
+            verification_tier = cleaned_tier
+        else:
+            invalid_verification_tier = True
+            verification_tier = raw_tier.strip()
+    is_lite_tier = verification_tier == "lite"
+
     unresolved = []
     definitions_by_id: dict[str, list[str]] = collections.defaultdict(list)
     graph: dict[str, list[str]] = {}
@@ -222,10 +309,11 @@ def main() -> int:
     ready_worktrees: dict[str, list[str]] = collections.defaultdict(list)
     ready_write_sets: dict[tuple[str, str], list[str]] = collections.defaultdict(list)
 
+    required_task_fields = LITE_TASK_FIELDS if is_lite_tier else TASK_FIELDS
+    required_task_headings = LITE_TASK_HEADINGS if is_lite_tier else TASK_HEADINGS
+
     for path, text in texts.items():
-        for number, line in enumerate(text.splitlines(), start=1):
-            if any(re.search(pattern, line, re.I) for pattern in PLACEHOLDERS):
-                unresolved.append({"file": str(path), "line": number, "text": line.strip()[:160]})
+        unresolved.extend(find_unresolved_markers(path, text))
         definitions = extract_definitions(path, text)
         for identifier in definitions:
             definitions_by_id[identifier].append(str(path))
@@ -234,7 +322,7 @@ def main() -> int:
             graph[direct_id] = parse_dependencies(text)
         if direct_id.startswith("TASK-"):
             issues = []
-            for name in TASK_FIELDS:
+            for name in required_task_fields:
                 if not substantive(field(text, name)):
                     issues.append(f"missing or provisional field: {name}")
             task_status = field(text, "Status").upper()
@@ -247,26 +335,26 @@ def main() -> int:
             overnight = field(text, "Overnight-safe").lower()
             if task_status not in {"BLOCKED", "READY FOR ENGINEER", "READY FOR AGENT"}:
                 issues.append("invalid or multiple-choice field: Status")
-            if execution_location not in {"Local", "Cloud", "Sandbox"}:
+            if (not is_lite_tier or execution_location) and execution_location not in {"Local", "Cloud", "Sandbox"}:
                 issues.append("invalid or multiple-choice field: Execution location")
-            if parallel_class not in {
+            if (not is_lite_tier or parallel_class) and parallel_class not in {
                 "Sequential", "Parallel-independent", "Parallel-partitioned",
                 "Parallel-coordinated", "Integration-bound", "Human-blocked",
                 "Environment-blocked", "Unsafe-to-parallelize",
             }:
                 issues.append("invalid or multiple-choice field: Parallelization class")
-            if collaboration_pattern not in {
+            if (not is_lite_tier or collaboration_pattern) and collaboration_pattern not in {
                 "Independent builder", "Builder-verifier", "Researcher-builder-verifier",
                 "Contract-first", "Sequential high-risk",
             }:
                 issues.append("invalid or multiple-choice field: Agent collaboration pattern")
-            if execution_size not in {"Small", "Medium", "Large"}:
+            if (not is_lite_tier or execution_size) and execution_size not in {"Small", "Medium", "Large"}:
                 issues.append("invalid or multiple-choice field: Agent execution size")
-            if not re.fullmatch(r"D[0-5]", delegation):
+            if (not is_lite_tier or delegation) and not re.fullmatch(r"D[0-5]", delegation):
                 issues.append("invalid or multiple-choice field: Delegation level")
-            if not re.fullmatch(r"M[0-4]", monitoring):
+            if (not is_lite_tier or monitoring) and not re.fullmatch(r"M[0-4]", monitoring):
                 issues.append("invalid or multiple-choice field: Monitoring level")
-            if overnight not in {"yes", "no"}:
+            if (not is_lite_tier or overnight) and overnight not in {"yes", "no"}:
                 issues.append("invalid or multiple-choice field: Overnight-safe")
             if task_status == "READY FOR AGENT" and delegation in {"D0", "D5"}:
                 issues.append("READY FOR AGENT conflicts with delegation level")
@@ -275,7 +363,7 @@ def main() -> int:
             if overnight == "yes" and monitoring not in {"M0", "M1"}:
                 issues.append("overnight-safe work requires M0 or M1 monitoring")
             task_sections = parse_sections(text)
-            for heading in TASK_HEADINGS:
+            for heading in required_task_headings:
                 if heading not in task_sections or not task_sections[heading].strip():
                     issues.append(f"missing or empty heading: {heading}")
             if "Tests and Evals" in task_sections and task_sections["Tests and Evals"].strip():
@@ -339,17 +427,6 @@ def main() -> int:
     missing_test_layers = [
         layer for layer in EXPECTED_TEST_LAYERS if not re.search(rf"\b{re.escape(layer)}\b", test_section_text)
     ]
-
-    raw_tier = field(master_text, "Verification tier")
-    invalid_verification_tier = False
-    verification_tier = "standard"
-    if raw_tier:
-        cleaned_tier = raw_tier.strip().lower()
-        if cleaned_tier in {"lite", "standard", "strict"}:
-            verification_tier = cleaned_tier
-        else:
-            invalid_verification_tier = True
-            verification_tier = raw_tier.strip()
 
     blocking_task_issues = {identifier: issues for identifier, issues in task_issues.items() if issues}
     task_plan_count = len(task_issues)

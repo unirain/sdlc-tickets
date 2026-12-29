@@ -524,6 +524,7 @@ def empty_ticket(ticket_id: str) -> dict[str, Any]:
         "next_steps": [],
         "blockers": [],
         "created_at": None,
+        "created_base": None,
         "updated_at": None,
         "event_count": 0,
         "children": [],
@@ -642,6 +643,7 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
             ticket["parent"] = data.get("parent") or None
             ticket["goal"] = data.get("goal") or ""
             ticket["created_at"] = event["at"]
+            ticket["created_base"] = data.get("base") or None
         elif kind == "phase":
             ticket["phase"] = data.get("phase")
             ticket["phase_reason"] = data.get("reason") or ""
@@ -1301,6 +1303,9 @@ def next_skill_for_phase(
         if action == "proceed-to-check" and phase == "Verifying":
             return "implementation-check"
     if phase == "Verifying":
+        tier = (ticket or {}).get("verification_tier") or ("lite" if kind == "fix" else "standard")
+        if tier == "lite":
+            return "lite-verifier"
         return "implementation-check"
     return None
 
@@ -1392,8 +1397,8 @@ def phase_guidance(
                 "and obtain human acceptance before `integrate` / `Done`."
             )
         return (
-            f"Verification check ({kind or 'fix'} · Verifying · tier={tier}): run lightweight `implementation-check` "
-            f"(and `independent-test` if regression coverage is needed) for `{ticket_id}` and record `verify` before `Done`."
+            f"Verification check ({kind or 'fix'} · Verifying · tier={tier}): run read-only `lite-verifier` "
+            f"(or `implementation-check` if escalated) for `{ticket_id}` and record `verify` before `Done`."
         )
     return None
 
@@ -1416,11 +1421,21 @@ def cmd_new(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
             ticket_markdown(ticket_id, args.kind, title, args.parent, goal, at),
             private=False,
         )
+    created_data: dict[str, Any] = {
+        "kind": args.kind,
+        "title": title,
+        "parent": args.parent,
+        "goal": goal,
+    }
+    if ctx.is_git:
+        head_sha = git_out(ctx.root, "rev-parse", "HEAD")
+        if head_sha:
+            created_data["base"] = head_sha
     created = write_event(
         ctx,
         ticket_id,
         "created",
-        {"kind": args.kind, "title": title, "parent": args.parent, "goal": goal},
+        created_data,
         at,
     )
     phase_event = write_event(ctx, ticket_id, "phase", {"phase": phase, "reason": "created"}, at)
@@ -2273,7 +2288,7 @@ def routing_context(ctx: Context, key: str, tickets: dict[str, dict[str, Any]]) 
         f"Session id: `{key}`  Worktree: `{ctx.root}`  Branch: `{ctx.branch or '-'}`",
         "",
         "Before changing code or docs, route this session (manage-tickets skill):",
-        "- `attach` the matching ticket, `new` a ticket, add a follow-up to a parent, or stay "
+        "- `attach` the matching ticket, `new` a ticket (`--kind fix` for bug fixes/small patches → `tier=lite` / `lite-verifier`), add a follow-up to a parent, or stay "
         "unbound for pure Q&A.",
         "- A unique branch match may be attached directly (tell the user); otherwise confirm "
         "with the user.",

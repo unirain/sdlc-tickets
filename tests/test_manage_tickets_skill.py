@@ -453,6 +453,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         "spec-readiness",
         "plan-readiness",
         "readiness-eval",
+        "lite-verifier",
         "independent-test",
         "implementation-check",
         "continuous-evals",
@@ -1045,6 +1046,7 @@ def test_verification_tiers_test_lock_and_eval_case_links(repo: Path, tmp_path: 
     ok(repo, "mandate", "feat-lite", "--task", "TASK-001", "--tier", "lite")
     ok(repo, "task", "feat-lite", "TASK-001", "--status", "Done")
     verifying = ok(repo, "phase", "feat-lite", "Verifying")
+    assert verifying["next_skill"] == "lite-verifier"
     assert "tier=lite" in verifying["guidance"] and "lite-verifier" in verifying["guidance"]
     ok(repo, "verify", "feat-lite", "--verdict", "pass", "--tier", "lite", "--note", "Lite verifier passed")
     assert tickets(repo)["feat-lite"]["verification_tier"] == "lite"

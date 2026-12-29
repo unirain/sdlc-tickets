@@ -1,6 +1,6 @@
 # Implementation Check Report Template
 
-Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-check-<head-sha8>.md` (never commit to Git). Record the structured verdict in Git via `tickets.py verify`.
+Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-check-<head-sha8>.md` (never commit to Git). Write prose and headings in the same primary language as the Ticket / approved docs while keeping canonical verdict tokens, severity tags, IDs, paths, and `sha256` intact. Record the structured verdict in Git via `tickets.py verify`.
 
 ```markdown
 ## Implementation Check Report

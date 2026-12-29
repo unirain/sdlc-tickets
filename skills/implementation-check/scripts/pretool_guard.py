@@ -147,20 +147,24 @@ def is_tracked_in_head(tickets_mod: Any, ctx: Any, rel: str) -> bool:
 def resolve_active_ticket(
     tickets_mod: Any, ctx: Any, session_id: str | None, explicit_ticket: str | None
 ) -> dict[str, Any] | None:
-    tickets, _ = tickets_mod.load_tickets(ctx)
-    if explicit_ticket and explicit_ticket in tickets:
-        return tickets[explicit_ticket]
-    if session_id:
-        try:
-            key = tickets_mod.session_key(ctx, session_id)
-            binding = tickets_mod.load_binding(ctx, key)
-            if binding and binding.get("ticket") in tickets:
-                return tickets[binding["ticket"]]
-        except Exception:
-            pass
-    matches = tickets_mod.branch_matches(ctx, tickets)
-    if len(matches) == 1:
-        return tickets[matches[0]]
+    # Fast path: scan only active worktrees first (avoids running git ls-tree across every local branch).
+    for include_branches in (False, True):
+        tickets, _ = tickets_mod.load_tickets(ctx, include_branches=include_branches)
+        if explicit_ticket and explicit_ticket in tickets:
+            return tickets[explicit_ticket]
+        if session_id:
+            try:
+                key = tickets_mod.session_key(ctx, session_id)
+                binding = tickets_mod.load_binding(ctx, key)
+                if binding and binding.get("ticket") in tickets:
+                    return tickets[binding["ticket"]]
+            except Exception:
+                pass
+        matches = tickets_mod.branch_matches(ctx, tickets)
+        if len(matches) == 1:
+            return tickets[matches[0]]
+        if not ctx.is_git:
+            break
     return None
 
 
@@ -190,11 +194,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     tool_name = str(event.get("tool_name") or "")
+    if tool_name not in WRITE_TOOLS and tool_name not in BASH_TOOLS:
+        return 0
     tool_input = event.get("tool_input")
     if not isinstance(tool_input, dict):
         tool_input = {}
 
     role = resolve_role(args.role, event)
+
+    # Fast path: allow non-mutating Bash commands immediately with zero module imports or git calls.
+    if tool_name in BASH_TOOLS:
+        cmd = str(tool_input.get("command") or tool_input.get("CommandLine") or "")
+        if role in READONLY_ROLES:
+            if not MUTATING_BASH_RE.search(cmd):
+                return 0
+        elif not DESTRUCTIVE_OR_EDIT_BASH_RE.search(cmd):
+            return 0
 
     script_dir = Path(__file__).resolve().parent
     check_mod = load_sibling_module("sdlc_check_impl", script_dir / "check_implementation.py")
@@ -209,23 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     if not ctx.is_git and not ctx.plans_dir.is_dir():
         return 0
 
-    session_id = event.get("session_id") or event.get("conversationId")
-    ticket = resolve_active_ticket(
-        tickets_mod, ctx, session_id if isinstance(session_id, str) else None, args.ticket
-    )
-    planned_tests: list[str] = []
-    protected_surfaces: list[str] = []
-    mandate_paths: set[str] = set()
-    if ticket:
-        plan_dir = ctx.plans_dir / ticket["id"]
-        contracts = check_mod.collect_plan_contracts(plan_dir, None)
-        planned_tests = contracts["planned_test_files"]
-        protected_surfaces = contracts["protected_surfaces"]
-        for doc in (ticket.get("mandate") or {}).get("docs") or []:
-            if doc.get("path"):
-                mandate_paths.add(strip_dot_slash(doc["path"]))
-
-    # 1. Read-only roles: block all edits outside .codex/tickets/reviews/ and mutating bash
+    # Fast path for read-only roles: no ticket/branch scan needed.
     if role in READONLY_ROLES:
         if tool_name in WRITE_TOOLS:
             for raw_path in extract_target_paths(tool_input):
@@ -243,6 +242,25 @@ def main(argv: list[str] | None = None) -> int:
                     "only read-only inspection, verification commands, and `tickets.py verify` are allowed."
                 )
         return 0
+
+    session_id = event.get("session_id") or event.get("conversationId")
+    ticket = resolve_active_ticket(
+        tickets_mod, ctx, session_id if isinstance(session_id, str) else None, args.ticket
+    )
+    if role == "builder" and (not ticket or ticket.get("phase") not in ("Executing", "Verifying")):
+        return 0
+
+    planned_tests: list[str] = []
+    protected_surfaces: list[str] = []
+    mandate_paths: set[str] = set()
+    if ticket:
+        plan_dir = ctx.plans_dir / ticket["id"]
+        contracts = check_mod.collect_plan_contracts(plan_dir, None)
+        planned_tests = contracts["planned_test_files"]
+        protected_surfaces = contracts["protected_surfaces"]
+        for doc in (ticket.get("mandate") or {}).get("docs") or []:
+            if doc.get("path"):
+                mandate_paths.add(strip_dot_slash(doc["path"]))
 
     # 2. Independent tester: test-only write boundary (Write tools + destructive Bash targeting non-tests)
     if role == "independent-tester":

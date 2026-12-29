@@ -1,0 +1,11 @@
+interface:
+  display_name: "Lite Verifier"
+  short_description: "Fast pure read-only verification for small bug fixes and tier=lite changes"
+  default_prompt: "Use $lite-verifier in a clean read-only context to quickly verify a fix ticket, follow-up, or tier=lite feature (check_implementation.py, changed path + 2 neighboring flows, targeted tests, compact audit) without running heavy independent-test unless auto-escalated."
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

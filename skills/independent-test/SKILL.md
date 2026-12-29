@@ -1,7 +1,7 @@
 ---
 name: independent-test
 context: fork
-description: Independently audit Builder unit tests and write/execute outer-loop black-box functional, integration, smoke, E2E, and regression tests in a clean context separate from the coding agent. Use when entering Verifying (or on demand for a high-risk TASK or fix) before implementation-check. Strictly limited to writing test files and local reports — never modifies production code or weakens failing assertions.
+description: Independently audit Builder unit tests and write/execute outer-loop black-box functional, integration, smoke, E2E, and regression tests in a clean context separate from the coding agent. Use ONLY for tier=standard or tier=strict feature verification (or when lite-verifier auto-escalates due to high-risk triggers, or when the user explicitly requests outer-loop independent testing). Do NOT use for routine fix tickets, follow-ups, or tier=lite changes — route those to lite-verifier instead. Strictly limited to writing test files and local reports — never modifies production code or weakens failing assertions.
 ---
 
 # Independent Outer-Loop Testing
@@ -19,13 +19,17 @@ Verify the implementation from a **clean, independent context** separate from th
 - **Failing tests are objective defect evidence.** If a valid black-box test fails against the implementation, stop and return `TESTS FAILED — RETURN TO BUILDER` with exact commands and failure outputs so the Builder fixes production code.
 - **Honest fallback.** If an isolated context is unavailable, explicitly mark `Evaluator mode: self-check-fallback (NOT independently verified)` in the report.
 
-## When to run (and when to slim down)
+## When to run (and when NOT to run)
 
+- **`tier=lite` (routine `fix` / `followup` / low-risk single-module `feature`) — DO NOT RUN HERE:** Route directly to pure read-only [lite-verifier](../lite-verifier/SKILL.md) **unless** `check_implementation.py` flags `verification_tier.escalation_required == true` or the user explicitly asks for `independent-test`.
 - **`feature` in `Verifying` with `tier=standard` or `tier=strict` (primary trigger):** Run whenever the approved `plan.md` tier is `standard`/`strict` (or auto-escalated from `lite` by `check_implementation.py`), or whenever `plan.md` specifies outer-loop tests (`Functional` black-box `AC-*`, `Integration`, `Smoke`, `E2E`, or full `Regression`).
-- **`tier=lite` (routine `fix` / low-risk single-module `feature`):** Skip authoring new outer-loop tests and route directly to pure read-only `lite-verifier` **unless** `check_implementation.py` flags `verification_tier.escalation_required == true`.
 - **Single high-risk `TASK` (optional):** Run with `--task TASK-NNN` focus to validate a critical contract, permission boundary, or enabler early.
-- **`fix` / `followup` (when escalated or regression hardening needed):** Confirm the reproduction regression test truly fails without the fix (or accurately targets the failure mode), verify neighboring regression and smoke paths, and add missing boundary tests if needed.
-- **Skip writing new tests** only when every applicable test layer in `plan.md` already has strong, unmocked coverage on disk — in that case, still audit Builder test integrity, execute all commands yourself, and write the test evidence report.
+- **Narrow-scope `fix` / escalated mode (only when escalated or explicitly requested on a `fix` without `plan.md`):** Keep scope tightly bounded — confirm the reproduction regression test accurately targets the defect without weakened assertions, test ONLY the **affected module + 2 nearest neighboring regression paths + targeted smoke check**, and run targeted affected test suites (plus full suite only if fast). Do **NOT** invent sprawling multi-layer E2E/Integration suites for unrelated modules.
+- **Skip writing new tests** when every applicable test layer already has strong, unmocked coverage on disk — in that case, still audit Builder test integrity, execute the relevant commands yourself, and write the test evidence report.
+
+## Target-language matching
+
+Write the test report prose, findings, `What Was NOT Tested`, and handoff summary in the **same primary language as the Ticket / approved docs** (e.g., Chinese docs → Chinese report), keeping canonical verdict tokens, IDs, file paths, and command outputs verbatim.
 
 ## Workflow
 
@@ -48,13 +52,13 @@ Verify the implementation from a **clean, independent context** separate from th
    - Run build, lint/typecheck (if configured), unit, functional, integration, smoke, E2E, and regression commands yourself.
    - If `check_implementation.py` reports non-empty `ui_verification.ui_files_changed` (or `plan.md` specifies UI states), start the app/page using available browser or screenshot tooling (Playwright, Chrome DevTools MCP, or built-in browser tool), verify desktop/mobile viewports and key states (default, empty, loading, error), inspect console/network errors, and save fresh screenshot evidence under `<state-dir>/reviews/screenshots/<ticket-id>-<state>.png` (never commit binary screenshots to Git unless golden tests are planned). Only place visual verification in `What Was NOT Tested` when no browser/screenshot capability is available in the environment.
    - Record exact commands, exit codes, and concise observed outputs. Never extrapolate results from unexecuted suites.
-5. **Verify test-only write boundary deterministically.**
+5. **Verify test-only write boundary deterministically & record fingerprint.**
    - Before writing the verdict, run:
      ```bash
      python3 <skills-root>/implementation-check/scripts/check_implementation.py <ticket-id> \
        --enforce-role independent-tester --since <pre-test-head-sha>
      ```
-   - It must exit `0`, proving that zero production/config/Mandate files were touched and zero existing tests were deleted or suffered net line loss.
+   - It must exit `0`, proving that zero production/config/Mandate files were touched and zero existing tests were deleted or suffered net line loss. Record the final `git.worktree_fingerprint` and exact executed command logs in the test report so downstream `implementation-check` can reuse fresh passing test evidence at the same `HEAD` without re-running slow suites unnecessarily.
 6. **Write the local test report and record structured ledger feedback.**
    - Resolve `<state-dir>` via `tickets.py path` (default `<main-worktree>/.codex/tickets`) and save the report using [references/test-report-template.md](references/test-report-template.md) to:
      `<state-dir>/reviews/<ticket-id>-test-<head-sha8>.md`

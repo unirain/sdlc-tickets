@@ -1,13 +1,14 @@
 # Independent Test Report Template
 
-Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-test-<head-sha8>.md` (never commit to Git).
+Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-test-<head-sha8>.md` (never commit to Git). Write prose and headings in the same primary language as the Ticket / approved docs while keeping canonical verdict tokens, IDs, paths, and commands intact.
 
 ```markdown
 ## Independent Test Report
 
 - Ticket: `<ticket-id>`
-- Scope: full | task (`TASK-NNN`) | fix
+- Scope: full | task (`TASK-NNN`) | fix (narrow-scope)
 - Head commit: `<full-sha>` (dirty: yes/no)
+- Worktree fingerprint: `<64-hex sha256 from check_implementation.py>`
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
 - Verdict: TESTS READY — HAND OFF TO IMPLEMENTATION-CHECK | TESTS FAILED — RETURN TO BUILDER | BLOCKED — ENVIRONMENT OR SPEC GAP
 

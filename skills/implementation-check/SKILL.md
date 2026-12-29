@@ -47,7 +47,7 @@ Inspect every deterministic flag in the JSON output:
 - `unplanned_files`: files changed outside `Expected write set` must be explicitly audited as minor tactical adaptations vs. unplanned drift.
 - `deleted_test_files` & `test_files_with_net_line_loss`: inspect diffs to confirm no test assertions were silently weakened or deleted.
 - `spec_id_inventory` & `plan_id_inventory`: mandatory checklist — every ID must be accounted for in Pass 3.
-- `existing_local_reviews`: check whether `independent-test` already ran for the current commit. For `effective_tier` in `("standard", "strict")`, if `plan.md` requires outer-loop tests (`Functional` black-box / `Integration` / `Smoke` / `E2E`) that have not been written or run, either require running [independent-test](../independent-test/SKILL.md) first or flag the missing layer as a `[BLOCKER]`.
+- `local_reviews.existing_reports` & `local_reviews.fresh_independent_test`: check whether `independent-test` already passed for the current clean codebase state (`reusable_evidence == true`). For `effective_tier` in `("standard", "strict")`, if `plan.md` requires outer-loop tests (`Functional` black-box / `Integration` / `Smoke` / `E2E`) that have not been written or run, either require running [independent-test](../independent-test/SKILL.md) first or flag the missing layer as a `[BLOCKER]`.
 - `verification_tier`: inspect `declared`, `effective`, `escalation_required`, and `escalation_reasons`. If a `lite` ticket tripped auto-escalation, require full `standard` dual-loop verification before certification.
 - `ui_verification`: if `ui_files_changed` is non-empty and `needs_visual_check` is `true`, verify whether UI screenshots/browser checks were executed or explicitly justified under `What Was NOT Checked` due to unavailable tooling.
 - `ticket.test_lock`: inspect whether `test-lock` was manually unlocked (`history`) during `fix` or rework and verify every unlocked test change was genuinely human-authorized rather than assertion weakening.
@@ -57,7 +57,9 @@ Inspect every deterministic flag in the JSON output:
 
 1. Verify test coverage across every applicable layer in `plan.md`'s **Test Strategy & Boundary Matrix** (`Unit`, `Functional`, `Integration`, `Smoke`, `E2E`, `Regression / NFR / AI Eval`).
 2. Confirm test integrity: no core business logic mocked away, bug fixes have true regression tests, and no pre-existing assertions were weakened.
-3. **Independently execute** the build, lint/typecheck, unit, functional, integration, smoke, E2E, and regression commands yourself and record exact exit codes and concise output evidence.
+3. **Execution evidence (avoid redundant full re-runs):**
+   - When `local_reviews.fresh_independent_test.reusable_evidence` is `true` (an isolated `independent-test` run already passed on the exact current clean codebase state and saved its logs on disk), **do NOT blindly re-run slow full build/lint/E2E/UI suites a second time**. Instead, read the `independent-test` report's exact commands, exit codes, and outputs, audit that every required layer is genuinely covered without core-logic mocking, and run only targeted spot-checks for any missing/unclear layer or quick sanity check.
+   - When `reusable_evidence` is `false` (no fresh `independent-test` pass, code changed since then, or `task`/`fix` mode), independently execute the relevant build, lint/typecheck, and test commands yourself and record exact exit codes and concise output evidence.
 
 ### Step 2: Pass 2 — Bugs & Security
 
@@ -93,7 +95,7 @@ Inspect the full `git diff` and modified files for:
    - `PASS WITH FOLLOW-UPS` (`verify --verdict pass-with-followups` — non-blocking minor items only; open `followup`s for each)
    - `FAIL — REWORK REQUIRED` (`verify --verdict fail-rework` — return to `Executing`; Builder fixes defects/tests, then re-run in a **new** clean context)
    - `FAIL — DESIGN/SPEC DRIFT (ESCALATE TO HUMAN)` (`verify --verdict fail-drift` — **stop**; never let the Builder silently reconcile material drift. Present the human two explicit choices: rework to match approved design, OR formally revise `spec.md`/`plan.md`, re-approve, and refresh `mandate`)
-4. Save the full report locally using [references/check-report-template.md](references/check-report-template.md) to `<state-dir>/reviews/<ticket-id>-check-<head-sha8>.md` (never commit to Git).
+4. Save the full report locally using [references/check-report-template.md](references/check-report-template.md) in the **same primary language as the Ticket / approved docs** (keeping canonical verdict tokens, severity tags, IDs, paths, and `sha256` intact) to `<state-dir>/reviews/<ticket-id>-check-<head-sha8>.md` (never commit to Git).
 5. **Deterministically prove pure read-only execution** before recording the verdict:
 
 ```bash

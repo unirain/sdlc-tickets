@@ -889,3 +889,230 @@ def test_ui_verification_and_lite_tier_auto_escalation(repo: Path) -> None:
     ev_bad = run_py(EVAL_PLAN, repo, str(bad_plan_dir), "--type", "feature")
     assert ev_bad.returncode == 1
     assert json.loads(ev_bad.stdout)["invalid_verification_tier"] is True
+
+
+def test_evaluators_ignore_valid_markdown_code_and_support_lite_plan_tasks(tmp_path: Path) -> None:
+    # 1. Markdown links, checkboxes, generics, HTML tags, array syntax, inline code, fenced blocks,
+    #    and status tags must NOT trigger false unresolved_markers in intent/spec/plan evaluators.
+    rich_body = (
+        "参见 [spec.md](docs/plans/demo/spec.md) 与 [Observed] 证据。\n"
+        "- [x] 支持 `list[str]`、`Promise<User>`、`<ticket-id>` 与 `<div>` 组件。\n"
+        "- [ ] 数组示例 [1, 2, 3] 与 items[0] 边界，条件 a < b && c > d。\n\n"
+        "```ts\n"
+        "// TODO: sample comment inside fenced code block\n"
+        "const list: Array<string> = ['a', 'b'];\n"
+        "```\n"
+    )
+    intent = tmp_path / "intent.md"
+    intent.write_text(
+        "# Intent: 中文意图\n\nType: Feature\n\n"
+        + "\n\n".join(
+            f"## {h}\n\n{rich_body}"
+            for h in (
+                "Context and Evidence",
+                "User Need and Affected Roles",
+                "Current State",
+                "Desired Outcome",
+                "Expected Behavior",
+                "Key Scenarios",
+                "Scope",
+                "Non-Goals and Must Remain Unchanged",
+                "Acceptance",
+                "Constraints and Guardrails",
+                "Dependencies and Assumptions",
+                "Open Questions",
+                "Human Approval",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_intent = run_py(EVAL_INTENT, tmp_path, str(intent), "--type", "feature")
+    assert res_intent.returncode == 0, res_intent.stdout
+    assert json.loads(res_intent.stdout)["unresolved_markers"] == []
+
+    # Real unfilled placeholder must still be caught.
+    intent_bad = tmp_path / "intent_bad.md"
+    intent_bad.write_text(intent.read_text(encoding="utf-8") + "\nOwner: [Human]\n待补充\n", encoding="utf-8")
+    res_intent_bad = run_py(EVAL_INTENT, tmp_path, str(intent_bad), "--type", "feature")
+    assert res_intent_bad.returncode == 1
+    assert len(json.loads(res_intent_bad.stdout)["unresolved_markers"]) == 2
+
+    spec = tmp_path / "spec.md"
+    spec.write_text(
+        "# Spec: 中文规格\n\nType: Feature\nIntent: [intent.md](docs/plans/demo/intent.md) v1\n\n"
+        + "\n\n".join(
+            f"## {h}\n\n"
+            + (
+                "- `FR-001`: 返回 Promise<User> 与 list[str]。\n"
+                if h == "Functional Requirements"
+                else "- `AC-001` verifies `FR-001`: 渲染 <Button /> 并通过测试。\n"
+                if h == "Acceptance Scenarios and Evals"
+                else rich_body
+            )
+            for h in (
+                "Intent Traceability",
+                "Parent Architecture and Inherited Decisions",
+                "Actors, Roles, and Permissions",
+                "Workflows, States, Errors, and Recovery",
+                "Functional Requirements",
+                "Business Rules",
+                "Data Requirements",
+                "Interfaces and Integrations",
+                "Architecture and Technology Impact",
+                "Agent, Model, Tool, Memory, and HIL Impact",
+                "Security, Privacy, and Compliance",
+                "Non-Functional and Operational Requirements",
+                "Rollout, Migration, and Rollback",
+                "Acceptance Scenarios and Evals",
+                "Decision Register",
+                "Constraints, Dependencies, Assumptions, and Risks",
+                "Requirement Traceability",
+                "Open Decisions",
+                "Human Approval",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_spec = run_py(EVAL_SPEC, tmp_path, str(spec), "--type", "feature")
+    assert res_spec.returncode == 0, res_spec.stdout
+    spec_data = json.loads(res_spec.stdout)
+    assert spec_data["unresolved_markers"] == []
+    assert spec_data["intent_reference_present"] is True
+
+    # 2. Verification tier: lite allows compact 8-field / 5-heading TASK plans without enterprise boilerplate.
+    lite_plan = tmp_path / "lite-plan"
+    write_feature_plan_bundle(lite_plan, include_all_layers=True, prose_write_set=False)
+    master = lite_plan / "plan.md"
+    master.write_text(
+        master.read_text(encoding="utf-8").replace(
+            "Base revision: abc1234",
+            "Base revision: abc1234\nVerification tier: lite\nVerification tier rationale: Single module change.",
+        ),
+        encoding="utf-8",
+    )
+    (lite_plan / "plans/tasks/TASK-001-core.md").write_text(
+        """# Task Plan: Compact Lite Task
+
+ID: TASK-001
+Status: READY FOR AGENT
+Parent: FEAT-001
+Requirements: FR-001
+Depends on: None
+Base revision: abc1234
+Expected write set: `src/app.py`, `tests/test_new.py`
+Protected files/surfaces: `src/auth.py`
+
+## Objective
+
+Update `list[str]` handling in src/app.py.
+
+## Implementation Boundary
+
+- Must change: `src/app.py`
+- Must not change: `src/auth.py`
+
+## Planned Steps
+
+1. Update src/app.py and verify `<Button />` compatibility.
+
+## Tests and Evals
+
+- Test files to add/update: `tests/test_new.py`
+- Commands: `pytest tests/test_new.py -q`
+
+## Completion Evidence
+
+Passing targeted test output.
+""",
+        encoding="utf-8",
+    )
+    res_lite = run_py(EVAL_PLAN, tmp_path, str(lite_plan), "--type", "feature")
+    assert res_lite.returncode == 0, res_lite.stdout
+    lite_data = json.loads(res_lite.stdout)
+    assert lite_data["verification_tier"] == "lite"
+    assert lite_data["structurally_complete"] is True
+    assert lite_data["unresolved_markers"] == []
+
+
+def test_fix_created_base_frontend_hooks_and_fresh_independent_test_reuse(repo: Path) -> None:
+    # 1. Create a feature branch with 7 unrelated files changed vs main.
+    git(repo, "checkout", "-q", "-b", "feat/large-branch")
+    (repo / "src/hooks").mkdir(parents=True, exist_ok=True)
+    (repo / "src/config").mkdir(parents=True, exist_ok=True)
+    for idx in range(7):
+        (repo / f"src/unrelated_{idx}.py").write_text(f"U = {idx}\n", encoding="utf-8")
+    commit_all(repo, "prior large branch work")
+
+    # 2. Open a small --kind fix ticket on top of the large branch and fix 1 React hook + 1 app config file.
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "new",
+        "fix-react-hook",
+        "--kind",
+        "fix",
+        "--title",
+        "Fix React hook bug",
+    )
+    (repo / "src/hooks/useCounter.ts").write_text("export const useCounter = () => 1;\n", encoding="utf-8")
+    (repo / "src/config/settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
+    (repo / "tests/test_hook.py").write_text("def test_hook():\n    assert True\n", encoding="utf-8")
+    commit_all(repo, "fix react hook bug")
+
+    # Must stay tier=lite: created_base scopes diff to the fix only, and src/hooks/ + src/config/settings.json
+    # are NOT false-flagged as agent-config/security surfaces!
+    fix_chk = json.loads(run_py(CHECK_IMPL, repo, "fix-react-hook", "--project-root", str(repo)).stdout)
+    assert fix_chk["verification_tier"]["declared"] == "lite"
+    assert fix_chk["verification_tier"]["effective"] == "lite"
+    assert fix_chk["verification_tier"]["escalation_required"] is False
+    assert fix_chk["verification_tier"]["non_test_code_files_count"] == 2
+    assert fix_chk["verification_tier"]["sensitive_files_changed"] == []
+
+    # Verifying guidance routes fix ticket directly to lite-verifier.
+    v_res = json.loads(
+        run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "phase", "fix-react-hook", "Verifying").stdout
+    )
+    assert v_res["next_skill"] == "lite-verifier"
+
+    # 3. Repo-root hooks/hooks.json still DOES escalate as an agent-config surface.
+    (repo / "hooks").mkdir(exist_ok=True)
+    (repo / "hooks/hooks.json").write_text("{}\n", encoding="utf-8")
+    commit_all(repo, "touch plugin hooks")
+    esc_chk = json.loads(run_py(CHECK_IMPL, repo, "fix-react-hook", "--project-root", str(repo)).stdout)
+    assert esc_chk["verification_tier"]["escalation_required"] is True
+    assert "hooks/hooks.json" in esc_chk["verification_tier"]["sensitive_files_changed"]
+
+    # 4. Fresh passing independent-test evidence is reusable by implementation-check until code mutates.
+    reviews_dir = repo / ".codex/tickets/reviews"
+    reviews_dir.mkdir(parents=True, exist_ok=True)
+    report_rel = ".codex/tickets/reviews/fix-react-hook-test.md"
+    (repo / report_rel).write_text("# Test report\nPASS\n", encoding="utf-8")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "verify",
+        "fix-react-hook",
+        "--stage",
+        "test",
+        "--verdict",
+        "pass",
+        "--report",
+        report_rel,
+        "--note",
+        "Outer tests green",
+    )
+    commit_all(repo, "commit test verification event")
+    reuse_ok = json.loads(run_py(CHECK_IMPL, repo, "fix-react-hook", "--project-root", str(repo)).stdout)
+    assert reuse_ok["local_reviews"]["fresh_independent_test"]["available"] is True
+    assert reuse_ok["local_reviews"]["fresh_independent_test"]["reusable_evidence"] is True
+
+    # Editing code after independent-test immediately invalidates reusable_evidence.
+    (repo / "src/hooks/useCounter.ts").write_text("export const useCounter = () => 2;\n", encoding="utf-8")
+    reuse_stale = json.loads(run_py(CHECK_IMPL, repo, "fix-react-hook", "--project-root", str(repo)).stdout)
+    assert reuse_stale["local_reviews"]["fresh_independent_test"]["reusable_evidence"] is False

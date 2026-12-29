@@ -38,11 +38,21 @@ UI_FILE_EXTS = {
 }
 SCREENSHOT_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 SENSITIVE_PATH_PATTERNS = (
+    # Security, auth, tenancy, permissions, and DB migrations anywhere in the repo
     re.compile(
-        r"(?:^|/)(?:auth|security|rbac|tenant|permission|migrations?|alembic|hooks|rules|skills|\.claude-plugin|\.github/workflows)/",
+        r"(?:^|/)(?:auth|security|rbac|tenant|permission|migrations?|alembic)/",
         re.I,
     ),
-    re.compile(r"(?:^|/)(?:pretool_guard\.py|hooks\.json|settings\.json)$", re.I),
+    # Agent/plugin configuration & CI workflows at repo root or dot-config dirs
+    # (intentionally excludes frontend/app hooks like src/hooks/ or app/hooks/)
+    re.compile(
+        r"^(?:\.(?:claude|claude-plugin|codex|agents|gemini|github/workflows)|hooks|rules|skills)/",
+        re.I,
+    ),
+    re.compile(
+        r"(?:^|/)(?:pretool_guard\.py|hooks\.json)$|^(?:\.(?:claude|codex|gemini|vscode)/)?settings\.json$",
+        re.I,
+    ),
 )
 VERIFICATION_TIERS = ("lite", "standard", "strict")
 LITE_MAX_NON_TEST_FILES = 5
@@ -271,14 +281,33 @@ def resolve_base_revision(
         if not rev:
             raise ValueError(f"Invalid --base revision: {explicit_base}")
         return rev
+    head_commit = tickets_mod.git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"{head}^{{commit}}")
     mandate_base = (ticket.get("mandate") or {}).get("base")
     if mandate_base:
         candidate = mandate_base.split("@", 1)[-1] if "@" in mandate_base else mandate_base
         rev = tickets_mod.git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
         if rev:
             return rev
+    if ctx.branch:
+        branch_entry = (ticket.get("branches") or {}).get(ctx.branch) or {}
+        branch_base = branch_entry.get("base")
+        if branch_base:
+            candidate = branch_base.split("@", 1)[-1] if "@" in branch_base else branch_base
+            rev = tickets_mod.git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+            if rev and (not head_commit or tickets_mod.git(ctx.root, "merge-base", "--is-ancestor", rev, head_commit).returncode == 0):
+                return rev
+    created_base = ticket.get("created_base")
+    if created_base:
+        rev = tickets_mod.git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"{created_base}^{{commit}}")
+        if rev and head_commit and tickets_mod.git(ctx.root, "merge-base", "--is-ancestor", rev, head_commit).returncode == 0:
+            if rev != head_commit:
+                return rev
+            if head == "HEAD":
+                dirty_status = tickets_mod.git_out(ctx.root, "status", "--porcelain=v1") or ""
+                if dirty_status.strip():
+                    return rev
     merge_base = tickets_mod.git_out(ctx.root, "merge-base", head, ctx.main_branch)
-    if merge_base and merge_base != tickets_mod.git_out(ctx.root, "rev-parse", head):
+    if merge_base and merge_base != head_commit:
         return merge_base
     parent = tickets_mod.git_out(ctx.root, "rev-parse", "--verify", "--quiet", f"{head}~1^{{commit}}")
     return parent or merge_base
@@ -711,6 +740,48 @@ def main(argv: list[str] | None = None) -> int:
         planned_test_files,
     )
 
+    # Detect whether a fresh passing independent-test report already exists at the current clean codebase state,
+    # allowing implementation-check to reuse its execution evidence without re-running slow suites twice.
+    fresh_test_event: dict[str, Any] | None = None
+    for item in reversed(ticket.get("verifications") or []):
+        if (item.get("stage") or "check") == "test" and item.get("scope") != "task":
+            if item.get("verdict") in ("pass", "pass-with-followups"):
+                fresh_test_event = item
+            break
+    fresh_test_commit = (fresh_test_event or {}).get("commit") or ""
+    fresh_test_report = (fresh_test_event or {}).get("report") or ""
+    fresh_test_report_exists = False
+    if fresh_test_report:
+        rp = Path(fresh_test_report)
+        candidates = [rp] if rp.is_absolute() else [ctx.root / rp, ctx.state_dir.parent.parent / rp]
+        fresh_test_report_exists = any(c.is_file() for c in candidates)
+    has_uncommitted_code = any(
+        "uncommitted" in item.get("sources", []) for item in relevant_changes
+    )
+    fresh_test_reusable = False
+    if fresh_test_event and fresh_test_report_exists and not has_uncommitted_code:
+        if not ctx.is_git:
+            fresh_test_reusable = True
+        elif fresh_test_commit and git_info["head_commit"]:
+            verified_full = tickets_mod.git_out(
+                ctx.root, "rev-parse", "--verify", "--quiet", f"{fresh_test_commit}^{{commit}}"
+            )
+            if verified_full and (
+                verified_full == git_info["head_commit"]
+                or (
+                    tickets_mod.git(ctx.root, "merge-base", "--is-ancestor", verified_full, git_info["head_commit"]).returncode == 0
+                    and tickets_mod.git_non_event_change_after(ctx, verified_full, git_info["head_commit"]) is None
+                )
+            ):
+                fresh_test_reusable = True
+    fresh_independent_test = {
+        "available": bool(fresh_test_event),
+        "commit": fresh_test_commit or None,
+        "report": fresh_test_report or None,
+        "report_exists": fresh_test_report_exists,
+        "reusable_evidence": fresh_test_reusable,
+    }
+
     hard_flags: list[str] = []
     if mandate_drift:
         hard_flags.append(f"mandate_doc_drift ({len(mandate_drift)} doc(s))")
@@ -799,6 +870,7 @@ def main(argv: list[str] | None = None) -> int:
         "local_reviews": {
             "existing_reports": existing_reviews,
             "suggested_report_path": suggested_report,
+            "fresh_independent_test": fresh_independent_test,
         },
         "hard_flags": hard_flags,
         "has_hard_flags": bool(hard_flags),

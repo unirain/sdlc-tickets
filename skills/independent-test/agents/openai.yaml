@@ -1,11 +1,11 @@
 interface:
   display_name: "Independent Test"
-  short_description: "Independently write and run outer-loop black-box tests"
-  default_prompt: "Use $independent-test in a clean context to audit Builder tests and independently write/execute black-box functional, integration, smoke, E2E, and regression tests without modifying production code."
+  short_description: "Outer-loop black-box tests for standard/strict features (not routine fixes)"
+  default_prompt: "Use $independent-test in a clean context ONLY for tier=standard/strict features (or auto-escalated high-risk changes) to audit Builder tests and independently write/execute black-box functional, integration, smoke, E2E, and regression tests without modifying production code. Route routine fixes and tier=lite changes to $lite-verifier instead."
 policy:
   products:
   - chatgpt
   - codex
   - api
   - atlas
-  allow_implicit_invocation: true
+  allow_implicit_invocation: false

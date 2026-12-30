@@ -14,14 +14,14 @@ A **Ticket** is one durable line of work — normally one `docs/plans/<ticket-id
 | Ticket | Durable work item; id = folder slug; `feature` or `fix` | `docs/plans/<id>/ticket.md` (Git) |
 | Event | Immutable fact, one file each: `created`, `phase`, `mandate`, `branch`, `task`, `followup`, `integrated`, `handoff`, `decision`, `verification`, `test_lock` | `docs/plans/<id>/ticket-events/*.json` (Git) |
 | Mandate | Approved docs (path + sha256 + status), authorized TASKs, base revision | `mandate` event |
-| Review report | Local detailed eval/test/audit reports (never committed) | `.codex/tickets/reviews/` (local, shared) |
+| Review & process artifacts | Per-ticket local eval/test/audit reports, UI screenshots, local eval outputs, and backups (never committed; gitignored via `docs/plans/*/local/`) | `<main-worktree>/docs/plans/<id>/local/{reviews,screenshots,evals,backups}/` (local, shared) |
 | Follow-up | Small fix attached to a Ticket (`FU-001`), no new folder | `followup` event |
-| Assignment | One session's working handoff on a Ticket | `.codex/tickets/assignments/` (local, shared) |
-| Binding | Which Ticket this session works on (`attach` / `new` / none) | `.codex/tickets/sessions/` (local, shared) |
+| Assignment | One session's working handoff on a Ticket | `<main-worktree>/.codex/tickets/assignments/` (local machine state, shared) |
+| Binding | Which Ticket this session works on (`attach` / `new` / none) | `<main-worktree>/.codex/tickets/sessions/` (local machine state, shared) |
 
 Phases: `Intent → Spec → Plan → Executing → Verifying → Done`, plus `Paused`, `Blocked`, `Cancelled`. A `fix` starts at `Executing`.
 
-**Continuity guarantees.** Live state is the fold of all event files found in every worktree (including uncommitted files) and every local branch tree, de-duplicated by filename. One file per event means parallel lanes never conflict on merge, events travel into `main` with the code, and progress stays visible from any checkout before merge. The local layer lives in the **main worktree's** `.codex/tickets/` (resolved through `git rev-parse --git-common-dir`), so removing a worktree never loses assignments. A Ticket can only be lost if a branch holding unmerged events is deleted — `doctor` guards that.
+**Continuity guarantees.** Live state is the fold of all event files found in every worktree (including uncommitted files) and every local branch tree, de-duplicated by filename. One file per event means parallel lanes never conflict on merge, events travel into `main` with the code, and progress stays visible from any checkout before merge. Local storage is cleanly split between **machine runtime state** (`<main-worktree>/.codex/tickets/` for `sessions/`, `assignments/`, `checkpoints/`, `.lock`, and `board/`) and **per-Ticket human/process artifacts** (`<main-worktree>/docs/plans/<id>/local/` for `reviews/`, `screenshots/`, `evals/`, and `backups/`). Both resolve to the **main worktree** via `git rev-parse --path-format=absolute --git-common-dir` (`tickets.py path` prints `<state-dir>`; `tickets.py path <id> [--reviews|--screenshots|--evals|--backups|--json]` prints the Ticket's shared `local/` path), so removing a temporary worktree never loses assignments, reports, or screenshots. A Ticket can only be lost if a branch holding unmerged events is deleted — `doctor` guards that (and warns non-blockingly when `.gitignore` lacks `docs/plans/*/local/`).
 
 ## Command
 
@@ -67,7 +67,7 @@ Before changing code or docs:
 
 **Phase gate rules.**
 - For a `feature` Ticket still in `Intent`, `Spec`, or `Plan`, **do not create implementation branches/worktrees or edit production code**. Enter the phase's readiness skill, run independent `readiness-eval` before the human gate, and stop for explicit approval. Only skip a readiness stage when the user explicitly waives it — record the waiver with `decision` (or create the Ticket as `--kind fix`) before advancing to `Executing`.
-- For a `feature` Ticket moving to `Done`, `phase <id> Done` **requires a fresh passing ticket-wide `verification` event** recorded by `implementation-check` (not stale from subsequent code/task/mandate edits) unless the user explicitly waives it with `--force`. Detailed eval/test/audit reports live locally in `.codex/tickets/reviews/` and are never committed.
+- For a `feature` Ticket moving to `Done`, `phase <id> Done` **requires a fresh passing ticket-wide `verification` event** recorded by `implementation-check` (not stale from subsequent code/task/mandate edits) unless the user explicitly waives it with `--force`. Detailed eval/test/audit reports and screenshots live locally under `<main-worktree>/docs/plans/<id>/local/{reviews,screenshots}/` and are never committed.
 
 ## 3. Record milestones as events (committed with the work)
 
@@ -79,7 +79,7 @@ Before changing code or docs:
 | TASK finished / blocked | `task <id> TASK-00N --status Done\|Blocked\|InProgress\|Dropped [--commit sha] [--note ...]` |
 | follow-up opened / closed | `followup <id> --open "..."` / `followup <id> --close FU-00N [--note ...]` |
 | durable decision | `decision <id> "..."` |
-| implementation verified | `verify <id> --verdict pass\|pass-with-followups\|fail-rework\|fail-drift [--stage check\|test] [--scope full\|task\|fix] [--tier lite\|standard\|strict] [--task TASK-NNN] [--evaluator-mode isolated-subagent\|standalone-session\|self-check-fallback] [--commit sha] [--report .codex/tickets/reviews/...] [--eval-case evals/...] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-NNN] [--sync-phase] [--session <sid>] [--note "..."]` |
+| implementation verified | `verify <id> --verdict pass\|pass-with-followups\|fail-rework\|fail-drift [--stage check\|test] [--scope full\|task\|fix] [--tier lite\|standard\|strict] [--task TASK-NNN] [--evaluator-mode isolated-subagent\|standalone-session\|self-check-fallback] [--commit sha] [--report docs/plans/<id>/local/reviews/...] [--eval-case evals/...] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-NNN] [--sync-phase] [--session <sid>] [--note "..."]` |
 | branch merged | `integrate <id> --branch feat/x [--into main]` on the target branch (`--force` after squash merges) |
 | acceptance / release | `phase <id> Verifying`, then `phase <id> Done` (rejects open tasks/follow-ups and unverified/stale `feature` tickets unless `--force`; warns on unverified `fix` tickets) |
 
@@ -127,5 +127,5 @@ The Hook never fails the session and never writes Ticket events. After compactio
 - Current user instructions > repository and external evidence > ticket state.
 - Do not attach a session to a Ticket the user did not intend; ask when ambiguous.
 - Do not mark approvals yourself — record `phase`/`mandate` only after the human approval recorded by the readiness skills.
-- Do not commit `.codex/tickets/`; do commit `docs/plans/<id>/ticket.md` and `ticket-events/`.
+- Do not commit `.codex/tickets/` or `docs/plans/*/local/` (ignore both in `.gitignore`); do commit `docs/plans/<id>/ticket.md` and `ticket-events/`.
 - Legacy `.codex/task-state/` snapshots are read-only history; consult them only when the user points to old work not yet migrated.

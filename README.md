@@ -72,17 +72,31 @@
 | `codex/hooks.json.template` | Codex `SessionStart`、`PreCompact` 与默认 `PreToolUse` 护栏 Hook 模板（`install.sh --no-guard` 可跳过护栏）。 |
 | `scripts/install.sh` | 一键安装脚本，支持通过 `--codex` / `--agy` 区分目标运行时，并支持 `--project <path>` 与 `--global` 安装。 |
 
-## 两层存储与 Worktree 连续性保证
+## 存储架构与 Worktree 连续性保证
 
-业务仓库内的数据严格分为两层，互不污染、不丢不乱：
+业务仓库内的数据按**「Git 不可变账本 / 机器内部运行态 / 单 Ticket 本地人类过程产物」**清晰拆分，互不污染、不丢不乱：
 
 1. **提交到 Git 的账本层** — `docs/plans/<ticket-id>/`
    - `ticket.md`：静态头信息（ID、类型、标题、父 Ticket、目标），创建后基本不改。
    - `ticket-events/<时间戳>-<随机hex>.json`：**一条不可变事件一个文件**（`created`、`phase`、`mandate`、`branch`、`task`、`followup`、`integrated`、`handoff`、`decision`、`verification`、`test_lock`）。
    - 当前 Ticket 状态由脚本实时汇总**所有 worktree 工作区（含未提交事件）与所有本地分支树（`git ls-tree`）**中的事件文件并按文件名去重折叠得出。
    - **合并不冲突**：同一张 Ticket 在多个 worktree 并行推进时只新增不同事件文件；事件随代码一起合入主干（自动识别 `main` / `master`）。
-2. **本地共享的会话交接与评审报告层（不提交）** — `<主 worktree>/.codex/tickets/`
-   - 通过 `git rev-parse --git-common-dir` 解析到主 worktree，所有 worktree 共享同一份 `sessions/`、`assignments/`、`checkpoints/` 与 `reviews/`（阶段 Eval、独立测试与实现审计详细报告均放本地，不污染业务仓库 Git），清理 worktree 不会丢失记录。
+2. **纯机器内部运行态（不提交）** — `<主 worktree>/.codex/tickets/`
+   - 通过 `git rev-parse --path-format=absolute --git-common-dir` 解析到主 worktree，所有 worktree 共享同一份 `sessions/`、`assignments/`、`checkpoints/`、`.lock` 与 `board/`，清理临时 worktree 不会丢失会话绑定与交接记录。
+3. **单个 Ticket 的本地过程产物（不提交）** — `<主 worktree>/docs/plans/<ticket-id>/local/`
+   - 同样通过 `git rev-parse --path-format=absolute --git-common-dir` 强制解析到**主 worktree 根目录**（绝不写入临时 worktree，避免删除 worktree 丢报告或并行 worktree 互不可见），统一收拢单张 Ticket 的全部人类可读过程产物：
+     ```text
+     <main-worktree>/docs/plans/<ticket-id>/local/
+     ├── reviews/        # intent/spec/plan readiness-eval、independent-test、implementation-check、lite-verifier 报告
+     ├── screenshots/    # UI 验收截图
+     ├── evals/          # 本地评测 JSON/产物
+     └── backups/        # 发布前备份快照等
+     ```
+   - **目标仓库 `.gitignore` 配置**：建议在业务仓库 `.gitignore` 中同时忽略上述两类本地目录（`tickets.py doctor` 在缺少 `docs/plans/*/local/` 忽略规则时会给出非阻断提醒，且即使暂未配置也不会误触发陈旧验证或未规划文件告警）：
+     ```gitignore
+     .codex/tickets/
+     docs/plans/*/local/
+     ```
 
 ## 安装方式
 
@@ -199,7 +213,7 @@ python3 ~/.claude/plugins/cache/unirain/sdlc-tickets/0.1.0/skills/manage-tickets
 | `board` | `/sdlc-tickets:board` | 生成看板并直接打开 |
 
 4. **压缩前后不丢线。** `PreCompact` 在压缩前把绑定与交接写入 `.codex/tickets/checkpoints/`，且在 Claude Code 下不输出任何内容，避免被当作压缩摘要的指令；压缩后 `SessionStart`（`source: compact`）立即恢复该 Ticket 的上下文。
-5. **提交与合入。** 用 `commit-code-changes` 提交，`docs/plans/<id>/ticket-events/*.json` 与对应代码放在同一个 commit，永远不要提交 `.codex/tickets/`；合回主干后执行 `integrate`。
+5. **提交与合入。** 用 `commit-code-changes` 提交，`docs/plans/<id>/ticket-events/*.json` 与对应代码放在同一个 commit，永远不要提交 `.codex/tickets/` 与 `docs/plans/*/local/`；合回主干后执行 `integrate`。
 6. **看板。** 输入 `/sdlc-tickets:board` 即可生成并直接打开看板（等价于说“打开 ticket 看板”）；也可用注入内容里的脚本路径手动执行：
 
 ```bash
@@ -244,7 +258,9 @@ $TICKETS test-lock <id> --lock [--repro-test tests/test_bug.py]   # fix Red 提�
 $TICKETS test-lock <id> --unlock --reason "人工授权更新预期断言"   # 审计留痕解锁
 $TICKETS branch <id> --task TASK-001 --purpose "..."
 $TICKETS task <id> TASK-001 --status Done --commit <sha>
-$TICKETS verify <id> --stage check --tier lite|standard|strict --verdict pass|pass-with-followups|fail-rework|fail-drift --scope full --evaluator-mode isolated-subagent --report .codex/tickets/reviews/<id>-check-<sha8>.md [--eval-case evals/<id>.json] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-001] [--sync-phase] --note "..."
+$TICKETS path                     # 输出机器运行态目录 <main-worktree>/.codex/tickets
+$TICKETS path <id> [--reviews|--screenshots|--evals|--backups|--json]  # 输出该 Ticket 在主 worktree 下的 local/ 目录
+$TICKETS verify <id> --stage check --tier lite|standard|strict --verdict pass|pass-with-followups|fail-rework|fail-drift --scope full --evaluator-mode isolated-subagent --report docs/plans/<id>/local/reviews/<id>-check-<sha8>.md [--eval-case evals/<id>.json] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-001] [--sync-phase] --note "..."
 $TICKETS followup <id> --open "修复边界问题"
 $TICKETS integrate <id> --branch <feat-branch>
 $TICKETS doctor --before-cleanup /path/to/worktree

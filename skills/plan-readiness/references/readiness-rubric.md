@@ -58,7 +58,7 @@ Use only after explicit human approval of the exact plan version, specification 
 - Bundle sha256: [from evaluate_plan.py]
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
 - Review round: [1/2 | 2/2 | manual]
-- Local report: [.codex/tickets/reviews/<ticket>-plan-<sha8>.md or none]
+- Local report: [docs/plans/<ticket>/local/reviews/<ticket>-plan-<sha8>.md or none]
 - Score: [0–100] / 100 ([Strong | Sufficient | Below threshold] · threshold: 80)
 - Findings: [BLOCKER/IMPORTANT/NIT with file/ID citations; max 5 nits]
 - Critical path: [summary]

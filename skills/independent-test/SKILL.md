@@ -11,7 +11,7 @@ Verify the implementation from a **clean, independent context** separate from th
 ## Non-negotiable permission & isolation contract
 
 - **Clean context separate from the Builder.** Run via `context: fork`, an independent `independent-tester` subagent, or a fresh standalone session. Do NOT rely on the coding conversation's explanation of how the implementation works.
-- **Test-only write boundary.** You MAY add or edit ONLY test files, test fixtures, and test helper scripts within the repository's test paths (plus save your local test report under `<main-worktree>/.codex/tickets/reviews/`).
+- **Test-only write boundary.** You MAY add or edit ONLY test files, test fixtures, and test helper scripts within the repository's test paths (plus save your local test report and UI screenshots under `<main-worktree>/docs/plans/<ticket-id>/local/{reviews,screenshots}/`).
 - **STRICTLY FORBIDDEN:**
   - Never modify production code, migrations, schemas, runtime configuration, or approved `intent.md` / `spec.md` / `plan.md`.
   - Never delete, skip, or weaken assertions in existing or newly written tests to make a failing test pass.
@@ -50,7 +50,7 @@ Write the test report prose, findings, `What Was NOT Tested`, and handoff summar
    - Keep newly written tests clean, deterministic, and idiomatic to the repository's existing test framework.
 4. **Execute the complete layered verification suite (including UI visual feedback loop when UI changed).**
    - Run build, lint/typecheck (if configured), unit, functional, integration, smoke, E2E, and regression commands yourself.
-   - If `check_implementation.py` reports non-empty `ui_verification.ui_files_changed` (or `plan.md` specifies UI states), start the app/page using available browser or screenshot tooling (Playwright, Chrome DevTools MCP, or built-in browser tool), verify desktop/mobile viewports and key states (default, empty, loading, error), inspect console/network errors, and save fresh screenshot evidence under `<state-dir>/reviews/screenshots/<ticket-id>-<state>.png` (never commit binary screenshots to Git unless golden tests are planned). Only place visual verification in `What Was NOT Tested` when no browser/screenshot capability is available in the environment.
+   - If `check_implementation.py` reports non-empty `ui_verification.ui_files_changed` (or `plan.md` specifies UI states), start the app/page using available browser or screenshot tooling (Playwright, Chrome DevTools MCP, or built-in browser tool), verify desktop/mobile viewports and key states (default, empty, loading, error), inspect console/network errors, and save fresh screenshot evidence under `<main-worktree>/docs/plans/<ticket-id>/local/screenshots/<ticket-id>-<state>.png` (resolve via `tickets.py path <ticket-id> --screenshots` or `check_implementation.py`'s `screenshots_dir`; never commit binary screenshots to Git unless golden tests are planned). Only place visual verification in `What Was NOT Tested` when no browser/screenshot capability is available in the environment.
    - Record exact commands, exit codes, and concise observed outputs. Never extrapolate results from unexecuted suites.
 5. **Verify test-only write boundary deterministically & record fingerprint.**
    - Before writing the verdict, run:
@@ -60,8 +60,8 @@ Write the test report prose, findings, `What Was NOT Tested`, and handoff summar
      ```
    - It must exit `0`, proving that zero production/config/Mandate files were touched and zero existing tests were deleted or suffered net line loss. Record the final `git.worktree_fingerprint` and exact executed command logs in the test report so downstream `implementation-check` can reuse fresh passing test evidence at the same `HEAD` without re-running slow suites unnecessarily.
 6. **Write the local test report and record structured ledger feedback.**
-   - Resolve `<state-dir>` via `tickets.py path` (default `<main-worktree>/.codex/tickets`) and save the report using [references/test-report-template.md](references/test-report-template.md) to:
-     `<state-dir>/reviews/<ticket-id>-test-<head-sha8>.md`
+   - Resolve `<reviews-dir>` via `tickets.py path <ticket-id> --reviews` (`<main-worktree>/docs/plans/<ticket-id>/local/reviews`) and save the report using [references/test-report-template.md](references/test-report-template.md) to:
+     `<reviews-dir>/<ticket-id>-test-<head-sha8>.md`
    - Explicitly document **`What Was NOT Tested`** (missing credentials, external sandbox unavailable, manual-only visual checks, etc.).
    - Record the structured test-stage verdict in the Ticket ledger (so the main flow, `SessionStart` Hook, and board see failures even across compaction or session restarts):
      ```bash
@@ -76,7 +76,7 @@ Write the test report prose, findings, `What Was NOT Tested`, and handoff summar
        --sync-phase
      ```
 7. **Commit valid new tests (when green) and emit verdict.**
-   - If you added/updated test files and the suite passes, keep them clean for atomic commit via `commit-code-changes` (do not commit `.codex/tickets/reviews/`).
+   - If you added/updated test files and the suite passes, keep them clean for atomic commit via `commit-code-changes` (do not commit `docs/plans/<ticket-id>/local/` or `.codex/tickets/`).
    - Emit one of three verdicts:
      - `TESTS READY — HAND OFF TO IMPLEMENTATION-CHECK` (`verify --stage test --verdict pass`): all applicable test layers implemented and passing; proceed directly to pure read-only [implementation-check](../implementation-check/SKILL.md).
      - `TESTS FAILED — RETURN TO BUILDER` (`verify --stage test --verdict fail-rework --blocker ... --sync-phase`): failing tests expose real implementation defects or regressions; return control to the main flow with structured blockers.

@@ -5,10 +5,14 @@ Committed layer (travels with code through branches and merges):
     docs/plans/<ticket-id>/ticket.md
     docs/plans/<ticket-id>/ticket-events/<stamp>-<hex>.json   (one immutable event per file)
 
-Local shared layer (never committed; shared by every worktree of the clone):
+Local machine runtime state layer (never committed; shared by every worktree of the clone):
     <main-worktree>/.codex/tickets/sessions/<session>.json
     <main-worktree>/.codex/tickets/assignments/<ticket-id>/<assignment>.json
     <main-worktree>/.codex/tickets/checkpoints/*.json
+    <main-worktree>/.codex/tickets/board/index.html
+
+Per-ticket local process artifact layer (never committed; gitignored via docs/plans/*/local/):
+    <main-worktree>/docs/plans/<ticket-id>/local/{reviews,screenshots,evals,backups}/
 """
 
 from __future__ import annotations
@@ -38,6 +42,8 @@ except ImportError:  # pragma: no cover - Unix is the supported environment.
 SCHEMA_VERSION = 1
 PLANS_DIR = Path("docs/plans")
 EVENTS_DIRNAME = "ticket-events"
+LOCAL_DIRNAME = "local"
+LOCAL_SUBDIRS = ("reviews", "screenshots", "evals", "backups")
 TICKET_FILENAME = "ticket.md"
 KINDS = ("feature", "fix")
 PHASES = (
@@ -209,6 +215,7 @@ class Context:
     main_branch: str
     branch: str | None
     session: str | None = None
+    main_root: Path | None = None
 
     @property
     def plans_dir(self) -> Path:
@@ -225,17 +232,34 @@ def discover_root(explicit: str | None) -> Path:
     return Path(top).resolve() if top else Path.cwd().resolve()
 
 
-def discover_state_dir(root: Path, explicit: str | None) -> Path:
+def discover_main_root(root: Path) -> Path:
+    common = git_out(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common:
+        common_path = Path(common).resolve()
+        return common_path.parent if common_path.name == ".git" else common_path
+    return root.resolve()
+
+
+def discover_state_dir(root: Path, explicit: str | None, *, main_root: Path | None = None) -> Path:
     if explicit:
         return Path(explicit).expanduser().resolve()
     if os.environ.get("TICKETS_STATE_DIR"):
         return Path(os.environ["TICKETS_STATE_DIR"]).expanduser().resolve()
-    common = git_out(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common:
-        common_path = Path(common).resolve()
-        main_root = common_path.parent if common_path.name == ".git" else common_path
-        return main_root / ".codex" / "tickets"
-    return root / ".codex" / "tickets"
+    base = main_root if main_root is not None else discover_main_root(root)
+    return base / ".codex" / "tickets"
+
+
+def main_worktree_root(ctx: Context) -> Path:
+    if ctx.main_root is not None:
+        return ctx.main_root
+    resolved = discover_main_root(ctx.root) if ctx.is_git else ctx.root.resolve()
+    ctx.main_root = resolved
+    return resolved
+
+
+def ticket_local_dir(ctx: Context, ticket_id: str) -> Path:
+    validate_ticket_id(ticket_id)
+    return main_worktree_root(ctx) / PLANS_DIR / ticket_id / LOCAL_DIRNAME
 
 
 def detect_main_branch(root: Path, is_git: bool, explicit: str | None) -> str:
@@ -257,28 +281,32 @@ def build_context_for_dir(target_dir: Path, args: argparse.Namespace) -> Context
     top = git_out(target_dir, "rev-parse", "--show-toplevel")
     root = Path(top).resolve() if top else target_dir.resolve()
     is_git = top is not None
+    main_root = discover_main_root(root) if is_git else root
     branch = git_out(root, "symbolic-ref", "--quiet", "--short", "HEAD") if is_git else None
     main_branch = detect_main_branch(root, is_git, args.main_branch)
     return Context(
         root=root,
-        state_dir=discover_state_dir(root, args.state_dir),
+        state_dir=discover_state_dir(root, args.state_dir, main_root=main_root if is_git else root),
         is_git=is_git,
         main_branch=main_branch,
         branch=branch,
+        main_root=main_root,
     )
 
 
 def build_context(args: argparse.Namespace) -> Context:
     root = discover_root(args.project_root)
     is_git = git_out(root, "rev-parse", "--is-inside-work-tree") == "true"
+    main_root = discover_main_root(root) if is_git else root
     branch = git_out(root, "symbolic-ref", "--quiet", "--short", "HEAD") if is_git else None
     main_branch = detect_main_branch(root, is_git, args.main_branch)
     return Context(
         root=root,
-        state_dir=discover_state_dir(root, args.state_dir),
+        state_dir=discover_state_dir(root, args.state_dir, main_root=main_root if is_git else root),
         is_git=is_git,
         main_branch=main_branch,
         branch=branch,
+        main_root=main_root,
     )
 
 
@@ -396,7 +424,19 @@ def list_worktrees(ctx: Context) -> list[dict[str, Any]]:
     return [item for item in worktrees if not item.get("bare")]
 
 
+def is_ticket_local_artifact_path(relative: str) -> bool:
+    norm = re.sub(r"^(?:\./)+", "", relative.replace("\\", "/")).lstrip("/")
+    parts = [part for part in norm.split("/") if part]
+    return (
+        len(parts) >= 4
+        and tuple(parts[:2]) == PLANS_DIR.parts
+        and parts[3] == LOCAL_DIRNAME
+    )
+
+
 def event_file_key(relative: str) -> tuple[str, str] | None:
+    if is_ticket_local_artifact_path(relative):
+        return None
     parts = Path(relative).parts
     if len(parts) != 5 or tuple(parts[:2]) != PLANS_DIR.parts or parts[3] != EVENTS_DIRNAME:
         return None
@@ -414,6 +454,8 @@ def uncommitted_event_files(worktree: Path) -> set[str]:
         relative = line[3:].strip().strip('"')
         if " -> " in relative:
             relative = relative.split(" -> ", 1)[1]
+        if is_ticket_local_artifact_path(relative):
+            continue
         if event_file_key(relative):
             found.add(relative)
     return found
@@ -445,7 +487,7 @@ def collect_ledger(ctx: Context, *, include_branches: bool = True) -> Ledger:
             continue
         for event_path in sorted(plans.glob(f"*/{EVENTS_DIRNAME}/*.json")):
             relative = str(event_path.relative_to(path))
-            if not event_file_key(relative):
+            if is_ticket_local_artifact_path(relative) or not event_file_key(relative):
                 continue
             try:
                 raw = event_path.read_text(encoding="utf-8")
@@ -464,6 +506,8 @@ def collect_ledger(ctx: Context, *, include_branches: bool = True) -> Ledger:
             listing = git_out(ctx.root, "ls-tree", "-r", "--name-only", branch, "--", str(PLANS_DIR))
             missing: list[str] = []
             for relative in (listing or "").splitlines():
+                if is_ticket_local_artifact_path(relative):
+                    continue
                 key = event_file_key(relative)
                 if not key:
                     continue
@@ -778,6 +822,8 @@ def fold_ledger(ledger: Ledger) -> dict[str, dict[str, Any]]:
 def is_ledger_event_path(relative: str) -> bool:
     norm = re.sub(r"^(?:\./)+", "", relative.replace("\\", "/")).lstrip("/")
     if norm.startswith(".codex/"):
+        return True
+    if is_ticket_local_artifact_path(norm):
         return True
     return event_file_key(norm) is not None
 
@@ -2218,6 +2264,19 @@ def cmd_doctor(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         binding = read_json(path)
         if isinstance(binding, dict) and binding.get("ticket") not in tickets:
             warnings.append(f"Session {binding.get('session')} is bound to unknown ticket {binding.get('ticket')}")
+
+    if ctx.is_git:
+        main_root = main_worktree_root(ctx)
+        probe = f"{PLANS_DIR.as_posix()}/_doctor_probe_/{LOCAL_DIRNAME}/reviews/probe.md"
+        if (
+            git(main_root, "check-ignore", "-q", probe).returncode != 0
+            and git(ctx.root, "check-ignore", "-q", probe).returncode != 0
+        ):
+            warnings.append(
+                "Repository .gitignore does not ignore `docs/plans/*/local/`; "
+                "add `docs/plans/*/local/` to `.gitignore` so local ticket artifacts stay untracked"
+            )
+
     return {
         "ok": not errors,
         "errors": errors,
@@ -2665,7 +2724,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="isolated-subagent",
     )
     verify.add_argument("--commit", help="Verified commit SHA (defaults to current HEAD).")
-    verify.add_argument("--report", help="Local report path under .codex/tickets/reviews/.")
+    verify.add_argument(
+        "--report",
+        help="Local report path under docs/plans/<ticket-id>/local/reviews/ (legacy .codex/tickets/reviews/ also accepted).",
+    )
     verify.add_argument("--eval-case", help="Optional permanent eval file path linked to this verification.")
     verify.add_argument("--note")
     verify.add_argument("--blocker", action="append", help="Structured blocker finding for rework feedback.")
@@ -2700,7 +2762,59 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="Serve a live board on 127.0.0.1.")
     serve.add_argument("--port", type=int, default=8765)
 
-    sub.add_parser("path", help="Print the shared local state directory.")
+    path_parser = sub.add_parser(
+        "path",
+        help="Print the shared local state directory, or a ticket's shared local/ artifact directory.",
+    )
+    path_parser.add_argument(
+        "ticket_id",
+        nargs="?",
+        help="Optional ticket id to resolve <main-worktree>/docs/plans/<ticket-id>/local.",
+    )
+    path_parser.add_argument("--ticket", dest="ticket_opt", help="Ticket id (alternative to positional ticket_id).")
+    path_group = path_parser.add_mutually_exclusive_group()
+    path_group.add_argument(
+        "--local",
+        action="store_const",
+        dest="subdir",
+        const="",
+        help="Print ticket local/ root (default when ticket_id is given).",
+    )
+    path_group.add_argument(
+        "--reviews",
+        action="store_const",
+        dest="subdir",
+        const="reviews",
+        help="Print ticket local/reviews/ path.",
+    )
+    path_group.add_argument(
+        "--screenshots",
+        action="store_const",
+        dest="subdir",
+        const="screenshots",
+        help="Print ticket local/screenshots/ path.",
+    )
+    path_group.add_argument(
+        "--evals",
+        action="store_const",
+        dest="subdir",
+        const="evals",
+        help="Print ticket local/evals/ path.",
+    )
+    path_group.add_argument(
+        "--backups",
+        action="store_const",
+        dest="subdir",
+        const="backups",
+        help="Print ticket local/backups/ path.",
+    )
+    path_group.add_argument(
+        "--subdir",
+        choices=LOCAL_SUBDIRS,
+        dest="subdir",
+        help="Subdirectory under ticket local/.",
+    )
+    path_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit resolved paths as JSON.")
     hook = sub.add_parser("hook", help="Handle a Claude Code, Codex, or Antigravity lifecycle Hook event from stdin.")
     hook.add_argument("--runtime", choices=("auto", "claude", "codex", "antigravity"), default="auto")
     return parser
@@ -2741,7 +2855,37 @@ def main(argv: list[str] | None = None) -> int:
                     emit_json({"continue": True})
             return 0
         if args.command == "path":
-            print(ctx.state_dir)
+            if args.ticket_id and args.ticket_opt and args.ticket_id != args.ticket_opt:
+                raise TicketError("Conflicting positional ticket_id and --ticket")
+            tid = args.ticket_id or args.ticket_opt
+            if not tid:
+                if args.subdir:
+                    raise TicketError(
+                        "Specify <ticket-id> when requesting --reviews, --screenshots, --evals, --backups, or --subdir"
+                    )
+                if args.as_json:
+                    emit_json({"state_dir": str(ctx.state_dir), "main_worktree": str(main_worktree_root(ctx))})
+                else:
+                    print(ctx.state_dir)
+            else:
+                local_root = ticket_local_dir(ctx, tid)
+                target = (local_root / args.subdir) if args.subdir else local_root
+                if args.as_json:
+                    emit_json(
+                        {
+                            "ticket": tid,
+                            "main_worktree": str(main_worktree_root(ctx)),
+                            "state_dir": str(ctx.state_dir),
+                            "local_dir": str(local_root),
+                            "reviews_dir": str(local_root / "reviews"),
+                            "screenshots_dir": str(local_root / "screenshots"),
+                            "evals_dir": str(local_root / "evals"),
+                            "backups_dir": str(local_root / "backups"),
+                            "path": str(target),
+                        }
+                    )
+                else:
+                    print(target)
         elif args.command == "list":
             result = cmd_list(ctx, args)
             if result is not None:

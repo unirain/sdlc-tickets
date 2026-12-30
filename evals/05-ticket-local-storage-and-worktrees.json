@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "id": "ticket-local-storage-and-worktree-isolation",
+  "name": "Per-ticket local/ artifacts always resolve to main worktree and never pollute fingerprints or verification freshness",
+  "category": "guardrail",
+  "added_at": "2026-12-30",
+  "isolation": "inplace",
+  "checks": [
+    {
+      "run": "python3 -c \"import json, pathlib, subprocess, sys, tempfile; root=pathlib.Path('.').resolve(); t=root/'skills/manage-tickets/scripts/tickets.py'; c=root/'skills/implementation-check/scripts/check_implementation.py'; base=pathlib.Path(tempfile.mkdtemp()); main=(base/'main'); main.mkdir(); wt=base/'wt-feat'; subprocess.run(['git','init','-q','-b','main'],cwd=main,check=True); (main/'app.py').write_text('x=1\\n'); env={'GIT_AUTHOR_NAME':'T','GIT_AUTHOR_EMAIL':'t@e','GIT_COMMITTER_NAME':'T','GIT_COMMITTER_EMAIL':'t@e','GIT_CONFIG_GLOBAL':'/dev/null','GIT_CONFIG_NOSYSTEM':'1'}; subprocess.run(['git','add','-A'],cwd=main,env=env,check=True); subprocess.run(['git','commit','-q','-m','init'],cwd=main,env=env,check=True); main_real=main.resolve(); subprocess.run([sys.executable,str(t),'--project-root',str(main),'new','feat-local','--title','Local'],cwd=main,env=env,check=True); subprocess.run(['git','add','-A'],cwd=main,env=env,check=True); subprocess.run(['git','commit','-q','-m','ticket'],cwd=main,env=env,check=True); subprocess.run(['git','worktree','add','-q',str(wt),'-b','feat/local'],cwd=main,env=env,check=True); p_local=subprocess.run([sys.executable,str(t),'--project-root',str(wt),'path','feat-local','--reviews'],cwd=wt,env=env,text=True,capture_output=True,check=True).stdout.strip(); assert p_local==str(main_real/'docs/plans/feat-local/local/reviews'), p_local; chk0=json.loads(subprocess.run([sys.executable,str(c),'feat-local','--project-root',str(main)],cwd=main,env=env,text=True,capture_output=True,check=True).stdout); fp0=chk0['git']['worktree_fingerprint']; rev=pathlib.Path(p_local); rev.mkdir(parents=True,exist_ok=True); (rev/'feat-local-check-12345678.md').write_text('# Report\\n'); chk1=json.loads(subprocess.run([sys.executable,str(c),'feat-local','--project-root',str(main),'--enforce-role','implementation-checker','--expect-fingerprint',fp0],cwd=main,env=env,text=True,capture_output=True,check=True).stdout); assert chk1['role_boundary_check']['ok'] is True; print('LOCAL_STORAGE_OK')\"",
+      "expect_exit": 0,
+      "contains": ["LOCAL_STORAGE_OK"]
+    }
+  ]
+}

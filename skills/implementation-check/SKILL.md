@@ -1,7 +1,7 @@
 ---
 name: implementation-check
 context: fork
-description: Independently verify a completed implementation in a pure read-only clean context against both empirical code/test evidence and faithfulness to approved intent.md, spec.md, plan.md, and architectural/design decisions (DEC-*). Use in the Verifying phase before integration/Done, or on demand for a single high-risk TASK or fix/followup. Never modifies production or test code; writes detailed audit reports locally under .codex/tickets/reviews/ and records structured verdicts via tickets.py verify.
+description: Independently verify a completed implementation in a pure read-only clean context against both empirical code/test evidence and faithfulness to approved intent.md, spec.md, plan.md, and architectural/design decisions (DEC-*). Use in the Verifying phase before integration/Done, or on demand for a single high-risk TASK or fix/followup. Never modifies production or test code; writes detailed audit reports locally under <main-worktree>/docs/plans/<ticket-id>/local/reviews/ and records structured verdicts via tickets.py verify.
 ---
 
 # Implementation Check (Pure Read-Only Audit)
@@ -14,7 +14,7 @@ Audit a completed implementation from a **clean, pure read-only context** separa
 
 - **Clean context separate from the Builder.** Run via `context: fork`, an independent read-only `implementation-checker` subagent, or a fresh standalone session. Never let the coding agent self-certify its own implementation.
 - **Pure read-only on codebase.** NEVER edit production code, test files, migrations, configs, or approved `intent.md` / `spec.md` / `plan.md`. The only permitted writes are:
-  1. Saving the detailed audit report locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-check-<head-sha8>.md` (never commit to Git), and
+  1. Saving the detailed audit report locally to `<main-worktree>/docs/plans/<ticket-id>/local/reviews/<ticket-id>-check-<head-sha8>.md` (never into a temporary worktree, never commit to Git), and
   2. Recording the structured verdict event via `tickets.py verify ...` (committed with the ticket ledger).
 - **Evidence before opinions.** Treat Agent Execution Reports and chat summaries as unverified claims. Inspect the real git diff, read the changed files, run `check_implementation.py`, and execute verification commands yourself.
 - **Honest fallback.** If isolated context is unavailable, explicitly mark `Evaluator mode: self-check-fallback (NOT independently verified)` in both the report and `tickets.py verify --evaluator-mode self-check-fallback`.
@@ -47,7 +47,7 @@ Inspect every deterministic flag in the JSON output:
 - `unplanned_files`: files changed outside `Expected write set` must be explicitly audited as minor tactical adaptations vs. unplanned drift.
 - `deleted_test_files` & `test_files_with_net_line_loss`: inspect diffs to confirm no test assertions were silently weakened or deleted.
 - `spec_id_inventory` & `plan_id_inventory`: mandatory checklist — every ID must be accounted for in Pass 3.
-- `local_reviews.existing_reports` & `local_reviews.fresh_independent_test`: check whether `independent-test` already passed for the current clean codebase state (`reusable_evidence == true`). For `effective_tier` in `("standard", "strict")`, if `plan.md` requires outer-loop tests (`Functional` black-box / `Integration` / `Smoke` / `E2E`) that have not been written or run, either require running [independent-test](../independent-test/SKILL.md) first or flag the missing layer as a `[BLOCKER]`.
+- `local_dir` / `reviews_dir` / `screenshots_dir`, `local_reviews.existing_reports` & `local_reviews.fresh_independent_test`: `check_implementation.py` resolves `local/` in `<main-worktree>/docs/plans/<ticket-id>/local/` (with backward-compatible fallback scan of `<state-dir>/reviews/` and `screenshots/`) and checks whether `independent-test` already passed for the current clean codebase state (`reusable_evidence == true`). For `effective_tier` in `("standard", "strict")`, if `plan.md` requires outer-loop tests (`Functional` black-box / `Integration` / `Smoke` / `E2E`) that have not been written or run, either require running [independent-test](../independent-test/SKILL.md) first or flag the missing layer as a `[BLOCKER]`.
 - `verification_tier`: inspect `declared`, `effective`, `escalation_required`, and `escalation_reasons`. If a `lite` ticket tripped auto-escalation, require full `standard` dual-loop verification before certification.
 - `ui_verification`: if `ui_files_changed` is non-empty and `needs_visual_check` is `true`, verify whether UI screenshots/browser checks were executed or explicitly justified under `What Was NOT Checked` due to unavailable tooling.
 - `ticket.test_lock`: inspect whether `test-lock` was manually unlocked (`history`) during `fix` or rework and verify every unlocked test change was genuinely human-authorized rather than assertion weakening.
@@ -95,7 +95,7 @@ Inspect the full `git diff` and modified files for:
    - `PASS WITH FOLLOW-UPS` (`verify --verdict pass-with-followups` — non-blocking minor items only; open `followup`s for each)
    - `FAIL — REWORK REQUIRED` (`verify --verdict fail-rework` — return to `Executing`; Builder fixes defects/tests, then re-run in a **new** clean context)
    - `FAIL — DESIGN/SPEC DRIFT (ESCALATE TO HUMAN)` (`verify --verdict fail-drift` — **stop**; never let the Builder silently reconcile material drift. Present the human two explicit choices: rework to match approved design, OR formally revise `spec.md`/`plan.md`, re-approve, and refresh `mandate`)
-4. Save the full report locally using [references/check-report-template.md](references/check-report-template.md) in the **same primary language as the Ticket / approved docs** (keeping canonical verdict tokens, severity tags, IDs, paths, and `sha256` intact) to `<state-dir>/reviews/<ticket-id>-check-<head-sha8>.md` (never commit to Git).
+4. Save the full report locally using [references/check-report-template.md](references/check-report-template.md) in the **same primary language as the Ticket / approved docs** (keeping canonical verdict tokens, severity tags, IDs, paths, and `sha256` intact) to `local_reviews.suggested_report_path` (`<main-worktree>/docs/plans/<ticket-id>/local/reviews/<ticket-id>-check-<head-sha8>.md`, or resolve via `tickets.py path <ticket-id> --reviews`; never commit to Git).
 5. **Deterministically prove pure read-only execution** before recording the verdict:
 
 ```bash
@@ -145,7 +145,7 @@ Read the structured JSON output returned by `tickets.py verify` (or `tickets.py 
 ## Default PreToolUse Write-Boundary & Test-Lock Guardrail
 
 `scripts/pretool_guard.py` (zero-dependency Python stdlib) is wired by default into Claude Code (`hooks/hooks.json`) and Codex (`codex/hooks.json.template`, opt-out via `install.sh --no-guard`). It resolves the active role automatically from `--role`, `SDLC_AGENT_ROLE`, or the hook event's `agent_type` / `subagent_type` (defaulting to `builder`), and silently passes in non-Git directories or unbound sessions:
-- Blocks `Edit`/`Write` and mutating `Bash` for read-only roles (`implementation-checker`, `readiness-evaluator`, `lite-verifier`).
-- Blocks non-test edits and mutating `Bash` on non-test paths for `independent-tester`.
+- Blocks `Edit`/`Write` and mutating `Bash` for read-only roles (`implementation-checker`, `readiness-evaluator`, `lite-verifier`) outside `docs/plans/<ticket-id>/local/` (and legacy `.codex/tickets/reviews/`), normalizing `..` and symlinks to prevent path traversal escapes.
+- Blocks non-test edits and mutating `Bash` on non-test paths (outside `docs/plans/<ticket-id>/local/` and legacy `.codex/tickets/reviews/`) for `independent-tester`.
 - Blocks edits and destructive `Bash` targeting approved `Mandate` docs and `Protected files/surfaces` for `builder` during `Executing` / `Verifying`.
 - **Enforces Red→Green & Rework Test Lock:** during `fix` `Executing` and `fail-rework` rounds, blocks Builder edits/deletions (including mutating `Bash`) on existing committed tests in `HEAD` (and all test files when `stage == "test"` rework or explicit `tickets.py test-lock <id> --lock` is active), while allowing brand-new untracked reproduction tests during Red phase until committed. Human-authorized edits to an existing test use `tickets.py test-lock <id> --unlock --reason "..."`.

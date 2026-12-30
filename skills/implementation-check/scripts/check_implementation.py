@@ -130,9 +130,17 @@ def matches_pattern(path: str, pattern: str) -> bool:
     return norm_path.startswith(norm_pat.rstrip("/") + "/")
 
 
+def is_ticket_local_path(path: str) -> bool:
+    norm = strip_dot_slash(path)
+    parts = [p for p in norm.split("/") if p]
+    return len(parts) >= 4 and parts[0] == "docs" and parts[1] == "plans" and parts[3] == "local"
+
+
 def is_ledger_or_local_path(path: str, ticket_id: str) -> bool:
     norm = strip_dot_slash(path)
     if norm.startswith(".codex/"):
+        return True
+    if is_ticket_local_path(norm):
         return True
     if re.fullmatch(r"docs/plans/[^/]+/ticket-events/[^/]+\.json", norm):
         return True
@@ -141,6 +149,8 @@ def is_ledger_or_local_path(path: str, ticket_id: str) -> bool:
 
 def is_ticket_plan_doc(path: str, ticket_id: str) -> bool:
     norm = strip_dot_slash(path)
+    if is_ticket_local_path(norm):
+        return False
     prefix = f"docs/plans/{ticket_id}/"
     return norm.startswith(prefix) and not norm.startswith(prefix + "ticket-events/")
 
@@ -363,22 +373,36 @@ def collect_git_changes(
 
     if base and head_commit and base != head_commit:
         raw_ns = tickets_mod.git_out(ctx.root, "diff", "--name-status", f"{base}..{head}") or ""
-        committed = parse_name_status(raw_ns)
+        committed = [(s, p) for s, p in parse_name_status(raw_ns) if not is_ticket_local_path(p)]
         raw_num = tickets_mod.git_out(ctx.root, "diff", "--numstat", f"{base}..{head}") or ""
-        numstat = parse_numstat(raw_num)
+        numstat = {p: counts for p, counts in parse_numstat(raw_num).items() if not is_ticket_local_path(p)}
 
     uncommitted: list[tuple[str, str]] = []
     dirty = False
     if head == "HEAD":
-        staged = parse_name_status(tickets_mod.git_out(ctx.root, "diff", "--cached", "--name-status") or "")
-        unstaged = parse_name_status(tickets_mod.git_out(ctx.root, "diff", "--name-status") or "")
+        staged = [
+            (s, p)
+            for s, p in parse_name_status(tickets_mod.git_out(ctx.root, "diff", "--cached", "--name-status") or "")
+            if not is_ticket_local_path(p)
+        ]
+        unstaged = [
+            (s, p)
+            for s, p in parse_name_status(tickets_mod.git_out(ctx.root, "diff", "--name-status") or "")
+            if not is_ticket_local_path(p)
+        ]
         untracked_raw = tickets_mod.git_out(ctx.root, "ls-files", "--others", "--exclude-standard") or ""
-        untracked = [("A", line.strip()) for line in untracked_raw.splitlines() if line.strip()]
+        untracked = [
+            ("A", line.strip())
+            for line in untracked_raw.splitlines()
+            if line.strip() and not is_ticket_local_path(line.strip())
+        ]
         uncommitted = staged + unstaged + untracked
-        dirty = bool(uncommitted)
+        dirty = any(not strip_dot_slash(p).startswith(".codex/") for _, p in uncommitted)
 
         wt_num = parse_numstat(tickets_mod.git_out(ctx.root, "diff", "--numstat", "HEAD") or "")
         for path, (a, d) in wt_num.items():
+            if is_ticket_local_path(path):
+                continue
             pa, pd = numstat.get(path, (0, 0))
             numstat[path] = (pa + a, pd + d)
         for _, path in untracked:
@@ -578,6 +602,8 @@ def main(argv: list[str] | None = None) -> int:
     mandate = ticket.get("mandate") or {}
     for doc in mandate.get("docs") or []:
         rel_path = doc.get("path", "")
+        if is_ticket_local_path(rel_path):
+            continue
         expected_sha = doc.get("sha256", "")
         disk_path = ctx.root / rel_path
         if not disk_path.is_file():
@@ -670,22 +696,40 @@ def main(argv: list[str] | None = None) -> int:
                     sensitive_files_changed.append(path)
 
     # 4. Local reviews, UI visual evidence & REVIEW.md discovery
-    reviews_dir = ctx.state_dir / "reviews"
-    existing_reviews = (
-        sorted(str(p) for p in reviews_dir.glob(f"{ticket['id']}-*.md"))
-        if reviews_dir.is_dir()
-        else []
+    # Primary location: <main-worktree>/docs/plans/<ticket-id>/local/{reviews,screenshots}/
+    # Backward-compatible fallback: <state-dir>/reviews/ and <state-dir>/{screenshots,reviews/screenshots}/
+    main_root = tickets_mod.main_worktree_root(ctx)
+    local_dir = tickets_mod.ticket_local_dir(ctx, ticket["id"])
+    reviews_dir = local_dir / "reviews"
+    screenshots_dir = local_dir / "screenshots"
+
+    legacy_reviews_dir = ctx.state_dir / "reviews"
+    legacy_screenshot_dirs = (
+        ctx.state_dir / "screenshots",
+        legacy_reviews_dir / "screenshots",
     )
-    screenshots_dir = reviews_dir / "screenshots"
-    visual_evidence_files = (
-        sorted(
-            str(p)
-            for p in screenshots_dir.glob(f"{ticket['id']}-*")
-            if p.is_file() and p.suffix.lower() in SCREENSHOT_EXTS
-        )
-        if screenshots_dir.is_dir()
-        else []
-    )
+
+    existing_reviews: list[str] = []
+    if reviews_dir.is_dir():
+        for p in sorted(reviews_dir.glob("*.md")):
+            if p.is_file():
+                existing_reviews.append(str(p))
+    if legacy_reviews_dir.is_dir():
+        for p in sorted(legacy_reviews_dir.glob(f"{ticket['id']}-*.md")):
+            if p.is_file() and str(p) not in existing_reviews:
+                existing_reviews.append(str(p))
+
+    visual_evidence_files: list[str] = []
+    for candidate_ss_dir in (screenshots_dir, reviews_dir / "screenshots"):
+        if candidate_ss_dir.is_dir():
+            for p in sorted(candidate_ss_dir.iterdir()):
+                if p.is_file() and p.suffix.lower() in SCREENSHOT_EXTS and str(p) not in visual_evidence_files:
+                    visual_evidence_files.append(str(p))
+    for legacy_ss_dir in legacy_screenshot_dirs:
+        if legacy_ss_dir.is_dir():
+            for p in sorted(legacy_ss_dir.glob(f"{ticket['id']}-*")):
+                if p.is_file() and p.suffix.lower() in SCREENSHOT_EXTS and str(p) not in visual_evidence_files:
+                    visual_evidence_files.append(str(p))
     needs_visual_check = bool(ui_files_changed) and not bool(visual_evidence_files)
 
     # 5. Verification tiering & deterministic auto-escalation (anti-downgrade guardrail)
@@ -752,8 +796,15 @@ def main(argv: list[str] | None = None) -> int:
     fresh_test_report = (fresh_test_event or {}).get("report") or ""
     fresh_test_report_exists = False
     if fresh_test_report:
-        rp = Path(fresh_test_report)
-        candidates = [rp] if rp.is_absolute() else [ctx.root / rp, ctx.state_dir.parent.parent / rp]
+        rp = Path(fresh_test_report).expanduser()
+        if rp.is_absolute():
+            candidates = [rp]
+        else:
+            candidates = [
+                ctx.root / rp,
+                main_root / rp,
+                ctx.state_dir.parent.parent / rp,
+            ]
         fresh_test_report_exists = any(c.is_file() for c in candidates)
     has_uncommitted_code = any(
         "uncommitted" in item.get("sources", []) for item in relevant_changes
@@ -823,6 +874,7 @@ def main(argv: list[str] | None = None) -> int:
             "ui_files_changed": ui_files_changed,
             "visual_evidence_files": visual_evidence_files,
             "needs_visual_check": needs_visual_check,
+            "screenshots_dir": str(screenshots_dir),
         },
         "rework_context": {
             "previous_rework_round": ticket.get("rework_round", 0),
@@ -867,7 +919,13 @@ def main(argv: list[str] | None = None) -> int:
         },
         "spec_id_inventory": spec_ids,
         "plan_id_inventory": plan_contracts["plan_id_inventory"],
+        "local_dir": str(local_dir),
+        "reviews_dir": str(reviews_dir),
+        "screenshots_dir": str(screenshots_dir),
         "local_reviews": {
+            "local_dir": str(local_dir),
+            "reviews_dir": str(reviews_dir),
+            "screenshots_dir": str(screenshots_dir),
             "existing_reports": existing_reviews,
             "suggested_report_path": suggested_report,
             "fresh_independent_test": fresh_independent_test,

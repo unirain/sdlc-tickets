@@ -35,7 +35,7 @@ python3 <skills-root>/implementation-check/scripts/check_implementation.py <tick
 1. **Inspect the actual `git diff`** for the changed files (`git.changed_files`) and any reproduction test added during Red phase (`ticket.test_lock.repro_tests` / `tests.test_files_changed`). Confirm existing assertions were not weakened or deleted.
 2. **Run targeted verification commands** (affected module tests, reproduction regression test, and relevant lint/typecheck if fast) — do NOT blindly run unrelated slow E2E suites.
 3. **Exercise live behavior:** run the affected CLI/function/app flow **plus at least 2 nearest neighboring flows** to verify the fix/change works in practice and did not break adjacent behavior.
-4. **UI check (only when `ui_verification.ui_files_changed` is non-empty):** verify existing local screenshots under `.codex/tickets/reviews/screenshots/` or inspect rendered UI/console errors if browser tooling is available; otherwise explicitly record the missing capability under `What Was NOT Checked`.
+4. **UI check (only when `ui_verification.ui_files_changed` is non-empty):** verify existing local screenshots under `<main-worktree>/docs/plans/<ticket-id>/local/screenshots/` (`screenshots_dir` from `check_implementation.py`, with legacy `.codex/tickets/reviews/screenshots/` fallback) or inspect rendered UI/console errors if browser tooling is available; otherwise explicitly record the missing capability under `What Was NOT Checked`.
 
 ### Step 2: Compact 3-pass audit
 
@@ -51,7 +51,7 @@ Check concisely with `file:line` evidence:
    python3 <skills-root>/implementation-check/scripts/check_implementation.py <ticket-id> \
      --enforce-role lite-verifier --expect-fingerprint <step0-worktree-fingerprint>
    ```
-2. Save a concise local report to `<state-dir>/reviews/<ticket-id>-check-<head-sha8>.md` (resolve `<state-dir>` via `tickets.py path`; never commit to Git).
+2. Save a concise local report to `<main-worktree>/docs/plans/<ticket-id>/local/reviews/<ticket-id>-check-<head-sha8>.md` (use `local_reviews.suggested_report_path` or resolve via `tickets.py path <ticket-id> --reviews`; never commit to Git).
 3. Record the structured verification verdict in the Ticket ledger:
    ```bash
    python3 <skills-root>/manage-tickets/scripts/tickets.py verify <ticket-id> \

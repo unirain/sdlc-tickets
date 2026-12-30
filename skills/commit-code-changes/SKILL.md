@@ -17,7 +17,7 @@ Create clean local commits after finishing and verifying a coding task. Preserve
 
 2. Verify the implementation and project artifacts.
    - If the repository maintains a code map (e.g., `docs/code-map/README.md` or a `maintain-code-map` skill), check whether indexed paths/symbols, entry points, responsibilities, workflow branches, or data authority changed; update the map and run its checker (e.g., `make check-code-map`) before staging, keeping map updates in the same logical commit.
-   - Include the task's new ticket event files (`docs/plans/<ticket-id>/ticket-events/*.json`, written by [manage-tickets](../manage-tickets/SKILL.md)) in the same commit as the code or docs they describe; never edit or delete existing event files. Never commit `.codex/tickets/`.
+   - Include the task's new ticket event files (`docs/plans/<ticket-id>/ticket-events/*.json`, written by [manage-tickets](../manage-tickets/SKILL.md)) in the same commit as the code or docs they describe; never edit or delete existing event files. Never commit `.codex/tickets/` or `docs/plans/*/local/`.
    - Run the relevant tests, linters, or build checks before committing.
    - Do not commit when a relevant check fails unless the user explicitly accepts the failure.
    - Recheck generated files and migrations when they are part of the task.

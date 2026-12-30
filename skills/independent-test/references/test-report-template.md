@@ -1,6 +1,6 @@
 # Independent Test Report Template
 
-Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-test-<head-sha8>.md` (never commit to Git). Write prose and headings in the same primary language as the Ticket / approved docs while keeping canonical verdict tokens, IDs, paths, and commands intact.
+Save locally to `<main-worktree>/docs/plans/<ticket-id>/local/reviews/<ticket-id>-test-<head-sha8>.md` (never commit to Git). Write prose and headings in the same primary language as the Ticket / approved docs while keeping canonical verdict tokens, IDs, paths, and commands intact.
 
 ```markdown
 ## Independent Test Report
@@ -36,7 +36,7 @@ Save locally to `<main-worktree>/.codex/tickets/reviews/<ticket-id>-test-<head-s
 - Tooling used: `<Playwright / Chrome DevTools MCP / Browser tool / Unavailable (explain)>`
 - Viewports & states checked: `<e.g. 1440x900, 390x844; default, empty, error>`
 - Console / network errors: None | `<exact errors>`
-- Screenshot evidence paths: `<.codex/tickets/reviews/screenshots/... or none>`
+- Screenshot evidence paths: `<docs/plans/<ticket-id>/local/screenshots/... or none>`
 - Visual discrepancies: None | `<description>`
 
 ### Failures & Defects Found (if any)

@@ -12,7 +12,7 @@ In an AI-native SDLC, **the configuration that steers agents** (`CLAUDE.md`, `AG
 1. **Deterministic proof over vibes.** Every eval case MUST include non-empty machine-checkable `checks` (command exit codes, output substrings/exact matches, file assertions, or JSON field checks). Avoid relying solely on LLM-as-judge.
 2. **Per-case workspace isolation.** Agent-invoking or mutating cases execute in an isolated temporary `git worktree` (or copied temp dir), preventing cross-case contamination.
 3. **Case-level pass rate.** A case passes only when setup succeeds, agent execution (when enabled) exits cleanly, and **every** check passes. Gate CI merges with `--min-pass-rate` (e.g., `0.9` or `1.0`).
-4. **Incident → permanent eval flywheel.** Every significant bug fix, security vulnerability, or production incident becomes a permanent eval case in `evals/`.
+4. **Incident → permanent eval flywheel.** Every significant bug fix, security vulnerability, or production incident becomes a permanent eval case in `evals/` (while ad-hoc per-ticket local eval runs/artifacts belong in `<main-worktree>/docs/plans/<ticket-id>/local/evals/`, gitignored via `docs/plans/*/local/`).
 5. **Live suite hygiene.** Start with 10 real tasks and grow to 20–50. Retire saturated cases that no longer discriminate as models improve, and continuously add real failure modes.
 
 ## Bundled script & templates

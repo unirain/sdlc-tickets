@@ -3,4 +3,5 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 .codex/tickets/
+docs/plans/*/local/
 .archify/

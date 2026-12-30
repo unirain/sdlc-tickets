@@ -38,23 +38,39 @@ READONLY_ROLES = ("implementation-checker", "readiness-evaluator", "lite-verifie
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "edit_file", "write_file"}
 BASH_TOOLS = {"Bash", "run_command"}
 
-# Strict mutating bash regex for pure read-only roles (blocks git add/commit too).
+# Fast-path shell mutation detectors (intentionally do NOT whitelist paths via regex
+# lookaheads so every candidate write target goes through full `..` / symlink resolution).
 MUTATING_BASH_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:rm\b|mv\b|cp\b|chmod\b|chown\b|truncate\b|unlink\b|"
     r"git\s+(?:add|commit|push|reset|checkout|restore|clean|rm|mv|apply|am|rebase|merge)\b|"
-    r"sed\s+-i|perl\s+-i|tee\b|touch\b)"
-    r"|(?:>>?)\s*(?!/dev/null\b)(?!\.codex/tickets/reviews/)"
+    r"sed\s+-i|perl\s+-[A-Za-z]*i|tee\b|touch\b)"
+    r"|(?:>>?)(?!&[0-9]+\b)\s*(?!/dev/null\b)"
 )
 
-# File-mutating bash regex for Builder / independent-tester (allows git add/commit/diff/pytest).
 DESTRUCTIVE_OR_EDIT_BASH_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:rm\b|mv\b|cp\b|truncate\b|unlink\b|"
     r"git\s+(?:rm|mv|checkout|restore|reset|clean|apply|am)\b|"
-    r"sed\s+-i|perl\s+-i|tee\b)"
-    r"|(?:>>?)\s*(?!/dev/null\b)(?!\.codex/tickets/reviews/)"
+    r"sed\s+-i|perl\s+-[A-Za-z]*i|tee\b)"
+    r"|(?:>>?)(?!&[0-9]+\b)\s*(?!/dev/null\b)"
 )
 
-REVIEWS_PATH_RE = re.compile(r"(?:^|/)\.codex/tickets/reviews/")
+READONLY_FORBIDDEN_GIT_SUBCOMMANDS = {
+    "add",
+    "commit",
+    "push",
+    "reset",
+    "checkout",
+    "restore",
+    "clean",
+    "rm",
+    "mv",
+    "apply",
+    "am",
+    "rebase",
+    "merge",
+}
+EDITING_GIT_SUBCOMMANDS = {"rm", "mv", "checkout", "restore", "reset", "clean", "apply", "am"}
+SHELL_EXPANSION_CHARS = ("$", "`", "*", "?")
 
 
 def load_sibling_module(name: str, path: Path) -> Any:
@@ -71,14 +87,308 @@ def strip_dot_slash(raw: str) -> str:
     return re.sub(r"^(?:\./)+", "", raw.replace("\\", "/")).lstrip("/")
 
 
-def normalize_rel(raw_path: str, repo_root: Path) -> str:
+def resolve_candidate_path(raw_path: str, repo_root: Path) -> Path:
     candidate = Path(raw_path).expanduser()
     if candidate.is_absolute():
+        return candidate.resolve()
+    return (repo_root.resolve() / candidate).resolve()
+
+
+def normalize_rel(raw_path: str, repo_root: Path, main_root: Path | None = None) -> str:
+    """Resolve `.` / `..` / symlinks and return a normalized repo-relative POSIX path when inside the repo."""
+    resolved = resolve_candidate_path(raw_path, repo_root)
+    roots = [repo_root.resolve()]
+    if main_root is not None and main_root.resolve() not in roots:
+        roots.append(main_root.resolve())
+    for base in roots:
         try:
-            return str(candidate.resolve().relative_to(repo_root.resolve())).replace("\\", "/")
+            rel = resolved.relative_to(base).as_posix()
+            return rel if rel else "."
         except ValueError:
-            return str(candidate.resolve()).replace("\\", "/")
-    return strip_dot_slash(raw_path)
+            continue
+    return resolved.as_posix()
+
+
+def is_allowed_local_artifact_path(
+    raw_path: str,
+    repo_root: Path,
+    main_root: Path | None = None,
+    state_dir: Path | None = None,
+) -> bool:
+    """True iff `raw_path` resolves (after collapsing `..` and symlinks) strictly inside:
+      - `<main-worktree or worktree>/docs/plans/<ticket-id>/local/...`
+      - `<state-dir or main-worktree or worktree>/.codex/tickets/reviews/...` (legacy fallback)
+    """
+    cleaned = raw_path.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\x00", "\n", "\r")):
+        return False
+    resolved = resolve_candidate_path(cleaned, repo_root)
+
+    roots = [repo_root.resolve()]
+    if main_root is not None and main_root.resolve() not in roots:
+        roots.insert(0, main_root.resolve())
+
+    # 1. Primary per-ticket local artifact dir: docs/plans/<ticket-id>/local/<file...>
+    for base in roots:
+        try:
+            parts = resolved.relative_to(base).parts
+        except ValueError:
+            continue
+        if (
+            len(parts) >= 5
+            and parts[0] == "docs"
+            and parts[1] == "plans"
+            and parts[2] not in ("", ".", "..")
+            and parts[3] == "local"
+        ):
+            return True
+
+    # 2. Backward-compatible legacy shared reviews dir: <state-dir>/reviews/<file...>
+    review_roots: list[Path] = []
+    if state_dir is not None:
+        review_roots.append((state_dir / "reviews").resolve())
+    for base in roots:
+        cand = (base / ".codex" / "tickets" / "reviews").resolve()
+        if cand not in review_roots:
+            review_roots.append(cand)
+    for rev_root in review_roots:
+        try:
+            parts = resolved.relative_to(rev_root).parts
+        except ValueError:
+            continue
+        if len(parts) >= 1:
+            return True
+
+    return False
+
+
+def strip_heredocs(cmd: str) -> str:
+    lines = cmd.splitlines()
+    if len(lines) <= 1:
+        return cmd
+    out: list[str] = []
+    end_marker: str | None = None
+    for line in lines:
+        if end_marker is not None:
+            if line.strip() == end_marker:
+                end_marker = None
+            continue
+        out.append(line)
+        match = re.search(r"<<[-~]?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_]+))", line)
+        if match:
+            end_marker = match.group(1) or match.group(2) or match.group(3)
+    return "\n".join(out)
+
+
+def analyze_bash_mutations(cmd: str, *, readonly_mode: bool) -> tuple[bool, list[str]]:
+    """Parse a shell command conservatively into `(parse_ok, mutated_raw_paths)`.
+
+    Returns `parse_ok = False` whenever the command uses unparseable quoting, forbidden git
+    mutations (in `readonly_mode`), dynamic shell expansions on write targets, or ambiguous
+    in-place flags that cannot be proven safe.
+    """
+    stripped = strip_heredocs(cmd)
+    if any(pat in stripped for pat in ("$(", "`")):
+        # Command substitution alongside mutating verbs/redirections cannot be statically trusted in readonly mode.
+        if readonly_mode:
+            return False, []
+
+    try:
+        lexer = shlex.shlex(stripped, posix=True, punctuation_chars=";&|><")
+        tokens = list(lexer)
+    except ValueError:
+        return False, []
+
+    # Split into simple command clauses on ;, &, &&, |, ||
+    clauses: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in (";", "&", "&&", "|", "||"):
+            if current:
+                clauses.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        clauses.append(current)
+
+    write_targets: list[str] = []
+
+    for clause in clauses:
+        # 1. Extract redirections (>, >>, 1>, 2>, &>, etc.) from the clause
+        cleaned_clause: list[str] = []
+        idx = 0
+        while idx < len(clause):
+            tok = clause[idx]
+            # Operator token `>` or `>>` (optionally preceded by a pure fd token like `1` or `2` or `&`)
+            if tok in (">", ">>", "&>", "&>>"):
+                if (
+                    cleaned_clause
+                    and cleaned_clause[-1].isdigit()
+                    and tok in (">", ">>")
+                ):
+                    cleaned_clause.pop()
+                if idx + 1 >= len(clause):
+                    return False, write_targets
+                nxt = clause[idx + 1]
+                # Handle `2>&1` / `>&2` tokenized as `>` then `&` then `1` or `&1`
+                if nxt == "&" and idx + 2 < len(clause) and clause[idx + 2].isdigit():
+                    idx += 3
+                    continue
+                if nxt.startswith("&") and nxt[1:].isdigit():
+                    idx += 2
+                    continue
+                if nxt != "/dev/null":
+                    if any(ch in nxt for ch in SHELL_EXPANSION_CHARS):
+                        return False, write_targets + [nxt]
+                    write_targets.append(nxt)
+                idx += 2
+                continue
+            # Combined token if any (e.g. `2>/dev/null`)
+            redir_match = re.match(r"^(?:[0-9]*|&)>>?(.*)$", tok)
+            if redir_match:
+                rest = redir_match.group(1)
+                if not rest:
+                    if idx + 1 >= len(clause):
+                        return False, write_targets
+                    rest = clause[idx + 1]
+                    idx += 2
+                else:
+                    idx += 1
+                if rest.startswith("&") and rest[1:].isdigit():
+                    continue
+                if rest != "/dev/null":
+                    if any(ch in rest for ch in SHELL_EXPANSION_CHARS):
+                        return False, write_targets + [rest]
+                    write_targets.append(rest)
+                continue
+            cleaned_clause.append(tok)
+            idx += 1
+
+        # 2. Strip leading VAR=val assignments
+        while cleaned_clause and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", cleaned_clause[0]):
+            cleaned_clause.pop(0)
+        if not cleaned_clause:
+            continue
+
+        verb = Path(cleaned_clause[0]).name
+        args = cleaned_clause[1:]
+
+        if verb == "git":
+            # Locate git subcommand (skipping global options like -C <dir>, --git-dir=..., -c k=v)
+            g_idx = 0
+            sub: str | None = None
+            while g_idx < len(args):
+                a = args[g_idx]
+                if a in ("-C", "-c", "--git-dir", "--work-tree"):
+                    g_idx += 2
+                    continue
+                if a.startswith("-"):
+                    g_idx += 1
+                    continue
+                sub = a
+                g_idx += 1
+                break
+            if sub:
+                if readonly_mode and sub in READONLY_FORBIDDEN_GIT_SUBCOMMANDS:
+                    return False, write_targets
+                if not readonly_mode and sub in EDITING_GIT_SUBCOMMANDS:
+                    sub_args = args[g_idx:]
+                    paths: list[str] = []
+                    after_dd = False
+                    for sa in sub_args:
+                        if sa == "--":
+                            after_dd = True
+                            continue
+                        if not after_dd and sa.startswith("-"):
+                            continue
+                        paths.append(sa)
+                    if not paths:
+                        return False, write_targets + ["."]
+                    write_targets.extend(paths)
+            continue
+
+        if verb in ("rm", "unlink", "truncate", "tee", "touch"):
+            pos = [a for a in args if a != "--" and not a.startswith("-")]
+            if not pos:
+                return False, write_targets
+            if any(any(ch in p for ch in SHELL_EXPANSION_CHARS) for p in pos):
+                return False, write_targets + pos
+            write_targets.extend(pos)
+            continue
+
+        if verb in ("chmod", "chown"):
+            pos = []
+            after_dd = False
+            for a in args:
+                if a == "--":
+                    after_dd = True
+                    continue
+                if not after_dd and a.startswith("-"):
+                    continue
+                pos.append(a)
+            # First positional is mode / owner[:group]; remaining are target paths.
+            targets = pos[1:]
+            if not targets:
+                return False, write_targets
+            if any(any(ch in p for ch in SHELL_EXPANSION_CHARS) for p in targets):
+                return False, write_targets + targets
+            write_targets.extend(targets)
+            continue
+
+        if verb == "cp":
+            if any(a == "-t" or a.startswith("--target-directory") for a in args):
+                return False, write_targets
+            pos = [a for a in args if a != "--" and not a.startswith("-")]
+            if len(pos) < 2:
+                return False, write_targets
+            dst = pos[-1]
+            if any(ch in dst for ch in SHELL_EXPANSION_CHARS):
+                return False, write_targets + [dst]
+            write_targets.append(dst)
+            continue
+
+        if verb == "mv":
+            pos = [a for a in args if a != "--" and not a.startswith("-")]
+            if len(pos) < 2:
+                return False, write_targets
+            if any(any(ch in p for ch in SHELL_EXPANSION_CHARS) for p in pos):
+                return False, write_targets + pos
+            write_targets.extend(pos)
+            continue
+
+        if verb in ("sed", "perl"):
+            is_inplace = any(
+                a == "--in-place"
+                or a.startswith("--in-place=")
+                or (a.startswith("-") and not a.startswith("--") and "i" in a[1:])
+                for a in args
+            )
+            if is_inplace:
+                # Extract target files after -e/-f options or first script argument
+                pos = []
+                has_explicit_script = False
+                a_idx = 0
+                while a_idx < len(args):
+                    a = args[a_idx]
+                    if a in ("-e", "-f"):
+                        has_explicit_script = True
+                        a_idx += 2
+                        continue
+                    if a.startswith("-"):
+                        a_idx += 1
+                        continue
+                    pos.append(a)
+                    a_idx += 1
+                targets = pos if has_explicit_script else pos[1:]
+                if not targets:
+                    return False, write_targets
+                if any(any(ch in p for ch in SHELL_EXPANSION_CHARS) for p in targets):
+                    return False, write_targets + targets
+                write_targets.extend(targets)
+            continue
+
+    return True, write_targets
 
 
 def normalize_role(raw: str | None) -> str | None:
@@ -112,7 +422,7 @@ def extract_target_paths(tool_input: dict[str, Any]) -> list[str]:
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
             paths.append(val.strip())
-    edits = tool_input.get("edits")
+    edits = tool_input.get("edits") or tool_input.get("Edits")
     if isinstance(edits, list):
         for item in edits:
             if isinstance(item, dict):
@@ -120,21 +430,6 @@ def extract_target_paths(tool_input: dict[str, Any]) -> list[str]:
                 if isinstance(val, str) and val.strip():
                     paths.append(val.strip())
     return paths
-
-
-def extract_bash_path_tokens(cmd: str, repo_root: Path) -> list[str]:
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        tokens = cmd.split()
-    out: list[str] = []
-    for tok in tokens:
-        cleaned = tok.lstrip(">").strip()
-        if not cleaned or cleaned.startswith("-"):
-            continue
-        if "/" in cleaned or "." in cleaned:
-            out.append(normalize_rel(cleaned, repo_root))
-    return out
 
 
 def is_tracked_in_head(tickets_mod: Any, ctx: Any, rel: str) -> bool:
@@ -224,23 +519,31 @@ def main(argv: list[str] | None = None) -> int:
     if not ctx.is_git and not ctx.plans_dir.is_dir():
         return 0
 
-    # Fast path for read-only roles: no ticket/branch scan needed.
+    main_root = tickets_mod.main_worktree_root(ctx)
+
+    # 1. Fast path for read-only roles: no ticket/branch scan needed.
     if role in READONLY_ROLES:
         if tool_name in WRITE_TOOLS:
             for raw_path in extract_target_paths(tool_input):
-                rel = normalize_rel(raw_path, ctx.root)
-                if not REVIEWS_PATH_RE.search(rel):
+                if not is_allowed_local_artifact_path(raw_path, ctx.root, main_root, ctx.state_dir):
+                    rel = normalize_rel(raw_path, ctx.root, main_root)
                     return block(
                         f"role `{role}` is strictly read-only on repository files; "
-                        f"cannot modify `{rel}` (only `.codex/tickets/reviews/` reports/screenshots may be written)."
+                        f"cannot modify `{rel}` (only `docs/plans/<ticket-id>/local/` artifacts "
+                        f"or legacy `.codex/tickets/reviews/` reports may be written)."
                     )
         elif tool_name in BASH_TOOLS:
             cmd = str(tool_input.get("command") or tool_input.get("CommandLine") or "")
             if MUTATING_BASH_RE.search(cmd):
-                return block(
-                    f"role `{role}` cannot run mutating shell command `{cmd.strip()[:120]}`; "
-                    "only read-only inspection, verification commands, and `tickets.py verify` are allowed."
-                )
+                parse_ok, targets = analyze_bash_mutations(cmd, readonly_mode=True)
+                if not parse_ok or not targets or not all(
+                    is_allowed_local_artifact_path(t, ctx.root, main_root, ctx.state_dir) for t in targets
+                ):
+                    return block(
+                        f"role `{role}` cannot run mutating shell command `{cmd.strip()[:120]}`; "
+                        "only read-only inspection, verification commands, `tickets.py verify`, and local writes "
+                        "under `docs/plans/<ticket-id>/local/` (or legacy `.codex/tickets/reviews/`) are allowed."
+                    )
         return 0
 
     session_id = event.get("session_id") or event.get("conversationId")
@@ -266,28 +569,58 @@ def main(argv: list[str] | None = None) -> int:
     if role == "independent-tester":
         if tool_name in WRITE_TOOLS:
             for raw_path in extract_target_paths(tool_input):
-                rel = normalize_rel(raw_path, ctx.root)
-                if REVIEWS_PATH_RE.search(rel):
+                if is_allowed_local_artifact_path(raw_path, ctx.root, main_root, ctx.state_dir):
                     continue
+                rel = normalize_rel(raw_path, ctx.root, main_root)
                 if rel in mandate_paths:
                     return block(
                         f"role `independent-tester` cannot modify approved Mandate doc `{rel}`."
                     )
-                if not check_mod.is_test_path(rel, planned_tests):
+                # Ensure path stays inside the repository/worktree before matching test patterns
+                resolved = resolve_candidate_path(raw_path, ctx.root)
+                in_repo = False
+                for base in (ctx.root.resolve(), main_root.resolve()):
+                    try:
+                        resolved.relative_to(base)
+                        in_repo = True
+                        break
+                    except ValueError:
+                        continue
+                if not in_repo or not check_mod.is_test_path(rel, planned_tests):
                     return block(
                         f"role `independent-tester` has a test-only write boundary; "
-                        f"cannot modify non-test path `{rel}`. Return defects to Builder instead."
+                        f"cannot modify non-test path `{rel}` (only test files and `docs/plans/<ticket-id>/local/` "
+                        "reports/screenshots may be written). Return defects to Builder instead."
                     )
         elif tool_name in BASH_TOOLS:
             cmd = str(tool_input.get("command") or tool_input.get("CommandLine") or "")
             if DESTRUCTIVE_OR_EDIT_BASH_RE.search(cmd):
-                for tok in extract_bash_path_tokens(cmd, ctx.root):
-                    if REVIEWS_PATH_RE.search(tok):
+                parse_ok, targets = analyze_bash_mutations(cmd, readonly_mode=False)
+                if not parse_ok:
+                    bad_hint = targets[0] if targets else cmd.strip()[:80]
+                    return block(
+                        f"role `independent-tester` cannot run unsafe mutating Bash `{bad_hint}`; "
+                        "only test files and `docs/plans/<ticket-id>/local/` (or legacy `.codex/tickets/reviews/`) "
+                        "reports/screenshots may be written."
+                    )
+                for raw_tok in targets:
+                    if is_allowed_local_artifact_path(raw_tok, ctx.root, main_root, ctx.state_dir):
                         continue
-                    if tok in mandate_paths or not check_mod.is_test_path(tok, planned_tests):
+                    tok = normalize_rel(raw_tok, ctx.root, main_root)
+                    resolved = resolve_candidate_path(raw_tok, ctx.root)
+                    in_repo = False
+                    for base in (ctx.root.resolve(), main_root.resolve()):
+                        try:
+                            resolved.relative_to(base)
+                            in_repo = True
+                            break
+                        except ValueError:
+                            continue
+                    if not in_repo or tok in mandate_paths or not check_mod.is_test_path(tok, planned_tests):
                         return block(
                             f"role `independent-tester` cannot mutate non-test path `{tok}` via Bash; "
-                            "only test files and `.codex/tickets/reviews/` reports may be written."
+                            "only test files and `docs/plans/<ticket-id>/local/` (or legacy `.codex/tickets/reviews/`) "
+                            "reports/screenshots may be written."
                         )
         return 0
 
@@ -298,7 +631,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if tool_name in WRITE_TOOLS:
             for raw_path in extract_target_paths(tool_input):
-                rel = normalize_rel(raw_path, ctx.root)
+                if is_allowed_local_artifact_path(raw_path, ctx.root, main_root, ctx.state_dir):
+                    continue
+                rel = normalize_rel(raw_path, ctx.root, main_root)
                 if rel in mandate_paths:
                     return block(
                         f"approved Mandate document `{rel}` is locked during `{ticket['phase']}` for ticket "
@@ -328,20 +663,40 @@ def main(argv: list[str] | None = None) -> int:
         elif tool_name in BASH_TOOLS:
             cmd = str(tool_input.get("command") or tool_input.get("CommandLine") or "")
             if DESTRUCTIVE_OR_EDIT_BASH_RE.search(cmd):
-                for tok in extract_bash_path_tokens(cmd, ctx.root):
-                    if tok in mandate_paths:
+                parse_ok, targets = analyze_bash_mutations(cmd, readonly_mode=False)
+                if not parse_ok and not targets:
+                    targets = ["."]
+                for raw_tok in targets:
+                    if not any(ch in raw_tok for ch in SHELL_EXPANSION_CHARS) and is_allowed_local_artifact_path(
+                        raw_tok, ctx.root, main_root, ctx.state_dir
+                    ):
+                        continue
+                    tok = (
+                        raw_tok
+                        if any(ch in raw_tok for ch in SHELL_EXPANSION_CHARS)
+                        else normalize_rel(raw_tok, ctx.root, main_root)
+                    )
+                    if tok in mandate_paths or (tok == "." and mandate_paths):
                         return block(
                             f"approved Mandate document `{tok}` cannot be mutated via Bash during `{ticket['phase']}` "
                             f"for ticket `{ticket['id']}`."
                         )
                     for pat in protected_surfaces:
-                        if check_mod.matches_pattern(tok, pat):
+                        if tok == "." or check_mod.matches_pattern(tok, pat):
                             return block(
                                 f"`{tok}` matches Protected surface `{pat}` in ticket `{ticket['id']}` and cannot be "
                                 "mutated via Bash without explicit human approval."
                             )
-                    if lock_mode in ("strict", "tracked-only") and check_mod.is_test_path(tok, planned_tests):
-                        if lock_mode == "strict" or is_tracked_in_head(tickets_mod, ctx, tok) or tok.endswith("/") or tok in ("tests", "test"):
+                    if lock_mode in ("strict", "tracked-only") and (
+                        tok == "." or check_mod.is_test_path(tok, planned_tests) or tok in ("tests", "test")
+                    ):
+                        if (
+                            lock_mode == "strict"
+                            or tok in (".", "tests", "test")
+                            or tok.endswith("/")
+                            or any(ch in tok for ch in SHELL_EXPANSION_CHARS)
+                            or is_tracked_in_head(tickets_mod, ctx, tok)
+                        ):
                             return block(
                                 f"test-lock (`{lock_mode}`) is active for ticket `{ticket['id']}`; "
                                 f"cannot mutate test path `{tok}` via Bash. Fix production code instead of altering tests, "

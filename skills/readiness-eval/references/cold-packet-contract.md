@@ -13,7 +13,7 @@ Pass ONLY structured pointers and deterministic outputs:
 - `target_path`: Path to `intent.md`, `spec.md`, or planning root (`docs/plans/<id>/`)
 - `upstream_paths`: Approved upstream docs (`intent.md` when evaluating `spec`; `intent.md` + `spec.md` when evaluating `plan`; parent spec/architecture if referenced)
 - `script_output`: Raw JSON output from `evaluate_intent.py`, `evaluate_spec.py`, or `evaluate_plan.py` (the evaluator re-runs the script to verify freshness and `sha256`)
-- `prior_report_path` *(Round 2 only, optional)*: Path to the Round 1 local report under `.codex/tickets/reviews/` (plus optional list of `changed_sections` or `git diff` of the artifact) so Round 2 runs a fast incremental delta re-check on prior `[BLOCKER]` items and modified sections instead of rescanning untouched parts of the codebase.
+- `prior_report_path` *(Round 2 only, optional)*: Path to the Round 1 local report under `<main-worktree>/docs/plans/<ticket-id>/local/reviews/` (plus optional list of `changed_sections` or `git diff` of the artifact) so Round 2 runs a fast incremental delta re-check on prior `[BLOCKER]` items and modified sections instead of rescanning untouched parts of the codebase.
 
 ### Strictly Forbidden
 Never pass any of the following into the evaluator prompt:
@@ -39,10 +39,10 @@ Never pass any of the following into the evaluator prompt:
 
 ## 4. Local Report Storage
 
-Save detailed reports to the shared local Ticket state directory (never commit to Git):
+Save detailed reports to the Ticket's shared `local/reviews/` directory in the main worktree (resolved via `tickets.py path <ticket-id> --reviews`; never commit to Git):
 
 ```text
-<main-worktree>/.codex/tickets/reviews/<ticket-id>-<stage>-<sha8>.md
+<main-worktree>/docs/plans/<ticket-id>/local/reviews/<ticket-id>-<stage>-<sha8>.md
 ```
 
 - `<stage>` is `intent`, `spec`, or `plan`.
@@ -64,7 +64,7 @@ Return this structure in the **target artifact's primary language** (the author 
 - Deterministic script: PASS | FAIL (coverage: <N>%, issues: <summary>)
 - Semantic score: <0-100> / 100 (<Strong | Sufficient | Below threshold> · threshold: <75|80>)
 - Verdict: NOT READY | READY FOR HUMAN APPROVAL | READY FOR HUMAN REVIEW
-- Local report: `<path to .codex/tickets/reviews/...>`
+- Local report: `<path to docs/plans/<ticket-id>/local/reviews/...>`
 
 ### Dimension Scores
 | Dimension | Weight | Score (0-4) | Critical | Evidence / Citation |

@@ -66,7 +66,7 @@ A decision is blocking when different reasonable answers change any of:
 - Artifact sha256: [from evaluate_spec.py]
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
 - Review round: [1/2 | 2/2 | manual]
-- Local report: [.codex/tickets/reviews/<ticket>-spec-<sha8>.md or none]
+- Local report: [docs/plans/<ticket>/local/reviews/<ticket>-spec-<sha8>.md or none]
 - Score: [0–100] / 100 ([Strong | Sufficient | Below threshold] · threshold: 75)
 - Findings: [BLOCKER/IMPORTANT/NIT with section/ID citations; max 5 nits]
 - Critical gaps: [none or list]

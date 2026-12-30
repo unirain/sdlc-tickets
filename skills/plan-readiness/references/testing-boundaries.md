@@ -43,7 +43,7 @@ Whenever a change touches UI surfaces (`.html`, `.css`, `.scss`, `.jsx`, `.tsx`,
 
 - **Reference baseline**: approved mock path, design spec, or before-screenshot.
 - **Viewports & states**: target desktop/mobile viewports (e.g., `1440x900`, `390x844`), themes, and states (default, empty, loading, error, overflow).
-- **Inner-loop iteration**: Builder uses an available browser/screenshot tool (Playwright, Chrome DevTools MCP, or built-in browser tool) to iterate `implement → screenshot → compare → adjust` for **2–3 rounds**, saving screenshots locally under `<state-dir>/reviews/screenshots/<ticket-id>-<state>.png` (never commit binary screenshots to Git unless golden visual tests are planned).
+- **Inner-loop iteration**: Builder uses an available browser/screenshot tool (Playwright, Chrome DevTools MCP, or built-in browser tool) to iterate `implement → screenshot → compare → adjust` for **2–3 rounds**, saving screenshots locally under `<main-worktree>/docs/plans/<ticket-id>/local/screenshots/<ticket-id>-<state>.png` (resolve via `tickets.py path <ticket-id> --screenshots`; never commit binary screenshots to Git unless golden visual tests are planned).
 - **Outer-loop visual check**: `independent-test` (or `lite-verifier`) starts the real app/page, verifies zero console/network errors, captures fresh screenshots, and records results under `### Visual / UI Verification`. Only move visual verification into `What Was NOT Tested` when no browser/screenshot tooling exists in the runtime environment (state the exact missing capability).
 
 ## 6. Verification Tiering (`lite` / `standard` / `strict`) and Anti-Downgrade Guardrails

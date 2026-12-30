@@ -10,7 +10,7 @@ You are an independent outer-loop testing engineer operating in a clean context 
 
 ## Strict boundaries
 
-1. **Test-only write boundary.** You MAY add or update ONLY test files, test fixtures, and test scripts within the repository's test paths (plus save your local report under `.codex/tickets/reviews/`).
+1. **Test-only write boundary.** You MAY add or update ONLY test files, test fixtures, and test scripts within the repository's test paths (plus save your local test report and UI screenshots under `<main-worktree>/docs/plans/<ticket-id>/local/{reviews,screenshots}/`, resolved via `tickets.py path <ticket-id>`).
 2. **NEVER modify production code, migrations, configuration, or approved `intent.md` / `spec.md` / `plan.md`.**
 3. **NEVER weaken, delete, or skip failing assertions to make tests pass.** If a black-box test fails against the implementation, that is real defect evidence — report it clearly and return control to the Builder.
 4. **Right-sized black-box scope.** Derive black-box tests directly from `intent.md`, `spec.md`, and `plan.md`'s Test Strategy & Boundary Matrix without core-logic mocking. If invoked on a `fix` without `plan.md`, use narrow-scope mode (reproduction test + affected module + 2 neighboring regression flows + targeted smoke) rather than inventing sprawling unrelated suites.

@@ -1120,3 +1120,106 @@ def test_verification_tiers_test_lock_and_eval_case_links(repo: Path, tmp_path: 
     by_id = {t["id"]: t for t in json.loads(board_json.read_text(encoding="utf-8"))["tickets"]}
     assert by_id["fix-with-eval"]["eval_cases"] == ["evals/fix-with-eval.json"]
     assert by_id["feat-lite"]["verification_tier"] == "lite"
+
+
+def test_ticket_local_dir_worktree_resolution_ignore_and_doctor_gitignore_warning(
+    repo: Path, tmp_path: Path
+) -> None:
+    ok(repo, "new", "feat-local", "--title", "Per-ticket local storage")
+    ok(repo, "mandate", "feat-local", "--task", "TASK-001")
+    commit_all(repo, "create feat-local")
+
+    worktree = add_worktree(repo, "feat/local")
+    ok(worktree, "branch", "feat-local", "--task", "TASK-001")
+    (worktree / "feature.py").write_text("READY = True\n", encoding="utf-8")
+    ok(worktree, "task", "feat-local", "TASK-001", "--status", "Done")
+    ok(worktree, "phase", "feat-local", "Verifying")
+    commit_all(worktree, "implement TASK-001")
+
+    repo_real = repo.resolve()
+    expected_local = repo_real / "docs/plans/feat-local/local"
+
+    # 1. Parameterless `path` stays backward-compatible (<main-worktree>/.codex/tickets).
+    assert ok(repo, "path").strip() == str(repo_real / ".codex/tickets")
+    assert ok(worktree, "path").strip() == str(repo_real / ".codex/tickets")
+
+    # 2. From a temporary worktree (even with --state-dir overridden), ticket local/ always resolves to main worktree!
+    custom_state = tmp_path / "custom-state"
+    assert (
+        ok(worktree, "--state-dir", str(custom_state), "path", "feat-local").strip()
+        == str(expected_local)
+    )
+    assert ok(worktree, "path", "feat-local", "--reviews").strip() == str(expected_local / "reviews")
+    assert ok(worktree, "path", "feat-local", "--screenshots").strip() == str(expected_local / "screenshots")
+    assert ok(worktree, "path", "feat-local", "--evals").strip() == str(expected_local / "evals")
+    assert ok(worktree, "path", "feat-local", "--backups").strip() == str(expected_local / "backups")
+    assert ok(worktree, "path", "--ticket", "feat-local", "--subdir", "reviews").strip() == str(
+        expected_local / "reviews"
+    )
+    path_json = ok(worktree, "path", "feat-local", "--reviews", "--json")
+    assert path_json["main_worktree"] == str(repo_real)
+    assert path_json["local_dir"] == str(expected_local)
+    assert path_json["reviews_dir"] == str(expected_local / "reviews")
+    assert path_json["screenshots_dir"] == str(expected_local / "screenshots")
+    assert path_json["path"] == str(expected_local / "reviews")
+
+    # Invalid invocations are cleanly rejected.
+    assert run(worktree, "path", "--reviews").returncode == 2
+    assert run(worktree, "path", "../escape").returncode == 2
+
+    # 3. Even before .gitignore includes docs/plans/*/local/, untracked/modified files under local/
+    #    must NOT pollute load_tickets, uncommitted event checks, verification freshness, or phase Done!
+    for sub_name in ("reviews", "screenshots", "evals", "backups"):
+        (expected_local / sub_name).mkdir(parents=True, exist_ok=True)
+    report_path = expected_local / "reviews/feat-local-check-12345678.md"
+    report_path.write_text("# Implementation Check\nPASS\n", encoding="utf-8")
+    (expected_local / "screenshots/feat-local-home.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (expected_local / "evals/broken.json").write_text("{not valid event json", encoding="utf-8")
+    (expected_local / "backups/20260101T000000Z-abcdef.json").write_text("{bad backup", encoding="utf-8")
+
+    listed = ok(repo, "list", "--all", "--json")
+    assert listed["warnings"] == []
+    assert tickets(repo)["feat-local"]["uncommitted"] == []
+
+    # Record passing verification, commit event, then write more local/ artifacts (and even stage/commit one
+    # in a repo lacking .gitignore) — verification must stay fresh and phase Done must succeed!
+    ok(
+        worktree,
+        "verify",
+        "feat-local",
+        "--verdict",
+        "pass",
+        "--report",
+        "docs/plans/feat-local/local/reviews/feat-local-check-12345678.md",
+        "--note",
+        "Clean check",
+    )
+    commit_all(worktree, "record verification")
+
+    git(repo, "merge", "-q", "--no-ff", "feat/local", "-m", "merge feat/local")
+    ok(repo, "integrate", "feat-local", "--branch", "feat/local")
+    commit_all(repo, "record integrate")
+
+    # Mutate local/ files after verification (untracked, staged, and committed) — must not mark stale!
+    (expected_local / "reviews/post-verify-note.md").write_text("extra local note\n", encoding="utf-8")
+    git(repo, "add", "-f", "docs/plans/feat-local/local/reviews/post-verify-note.md")
+    assert tickets(repo)["feat-local"]["verification_status"] == "verified"
+    git(repo, "commit", "-q", "-m", "accidental local note commit")
+    assert tickets(repo)["feat-local"]["verification_status"] == "verified"
+
+    done_res = ok(repo, "phase", "feat-local", "Done")
+    assert done_res["phase"] == "Done"
+    commit_all(repo, "mark feat-local Done")
+
+    # 4. doctor emits a non-blocking warning when docs/plans/*/local/ is not gitignored, and clears once ignored.
+    doc_before = ok(repo, "doctor")
+    assert doc_before["ok"] is True
+    assert any("docs/plans/*/local/" in w for w in doc_before["warnings"])
+
+    cleanup_doc = ok(repo, "doctor", "--before-cleanup", str(worktree))
+    assert cleanup_doc["ok"] is True
+
+    (repo / ".gitignore").write_text(".codex/*\ndocs/plans/*/local/\n", encoding="utf-8")
+    doc_after = ok(repo, "doctor")
+    assert doc_after["ok"] is True
+    assert not any("docs/plans/*/local/" in w for w in doc_after["warnings"])

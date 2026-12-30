@@ -72,7 +72,7 @@ The human may resolve it, narrow scope to remove it, explicitly accept the risk,
 - Artifact sha256: [from evaluate_intent.py]
 - Evaluator mode: isolated-subagent | standalone-session | self-check-fallback (NOT independently verified)
 - Review round: [1/2 | 2/2 | manual]
-- Local report: [.codex/tickets/reviews/<ticket>-intent-<sha8>.md or none]
+- Local report: [docs/plans/<ticket>/local/reviews/<ticket>-intent-<sha8>.md or none]
 - Score: [0–100] / 100 ([Strong | Sufficient | Below threshold] · threshold: 75)
 - Findings: [BLOCKER/IMPORTANT/NIT with section citations; max 5 nits]
 - Critical gaps: [none or concise list]

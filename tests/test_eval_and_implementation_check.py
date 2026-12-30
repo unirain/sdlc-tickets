@@ -1116,3 +1116,395 @@ def test_fix_created_base_frontend_hooks_and_fresh_independent_test_reuse(repo: 
     (repo / "src/hooks/useCounter.ts").write_text("export const useCounter = () => 2;\n", encoding="utf-8")
     reuse_stale = json.loads(run_py(CHECK_IMPL, repo, "fix-react-hook", "--project-root", str(repo)).stdout)
     assert reuse_stale["local_reviews"]["fresh_independent_test"]["reusable_evidence"] is False
+
+
+def test_check_implementation_local_dirs_fallback_fingerprint_immunity_and_worktree_reuse(
+    repo: Path, tmp_path: Path
+) -> None:
+    # Deliberately omit docs/plans/*/local/ from .gitignore to prove explicit script-level immunity.
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "new", "local-check", "--title", "Local check")
+    plan_dir = repo / "docs/plans/local-check"
+    (plan_dir / "intent.md").write_text("# Intent\n\nDesired outcome: Add UI greeting.\n", encoding="utf-8")
+    (plan_dir / "spec.md").write_text("# Spec\n- `FR-001`: Render greeting.\n", encoding="utf-8")
+    write_feature_plan_bundle(plan_dir, include_all_layers=True, prose_write_set=False)
+    # Widen Expected write set to include src/ui.tsx AND protect docs/plans/local-check/* to test local/ immunity!
+    task_file = plan_dir / "plans/tasks/TASK-001-core.md"
+    task_file.write_text(
+        task_file.read_text(encoding="utf-8")
+        .replace(
+            "Expected write set: `src/app.py`, `tests/test_new.py`",
+            "Expected write set: `src/app.py`, `src/ui.tsx`, `tests/test_new.py`",
+        )
+        .replace(
+            "Protected files/surfaces: `src/auth.py`",
+            "Protected files/surfaces: `src/auth.py`, `docs/plans/local-check/*`",
+        ),
+        encoding="utf-8",
+    )
+    commit_all(repo, "approve local-check docs")
+    base_sha = git(repo, "rev-parse", "HEAD")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "mandate",
+        "local-check",
+        "--doc",
+        "docs/plans/local-check/intent.md",
+        "--doc",
+        "docs/plans/local-check/spec.md",
+        "--doc",
+        "docs/plans/local-check/plan.md",
+        "--task",
+        "TASK-001",
+        "--base",
+        base_sha,
+    )
+    commit_all(repo, "mandate local-check")
+
+    # Open a secondary worktree and implement UI + code changes there.
+    wt = repo.parent / "wt-local-check"
+    git(repo, "worktree", "add", "-q", str(wt), "-b", "feat/local-check")
+    run_py(TICKETS_SCRIPT, wt, "--project-root", str(wt), "branch", "local-check", "--task", "TASK-001")
+    (wt / "src/ui.tsx").write_text("export const Greeting = () => <p>Hi</p>;\n", encoding="utf-8")
+    (wt / "tests/test_new.py").write_text("def test_ui():\n    assert True\n", encoding="utf-8")
+    commit_all(wt, "implement UI in secondary worktree")
+
+    repo_real = repo.resolve()
+    expected_local = repo_real / "docs/plans/local-check/local"
+    expected_reviews = expected_local / "reviews"
+    expected_screenshots = expected_local / "screenshots"
+
+    # 1. Running check_implementation from secondary worktree points local_dir/reviews_dir/screenshots_dir
+    #    and suggested_report_path to <main-worktree>/docs/plans/local-check/local/...!
+    custom_state = tmp_path / "ext-state"
+    wt_chk = json.loads(
+        run_py(
+            CHECK_IMPL,
+            wt,
+            "local-check",
+            "--project-root",
+            str(wt),
+            "--state-dir",
+            str(custom_state),
+        ).stdout
+    )
+    assert wt_chk["local_dir"] == str(expected_local)
+    assert wt_chk["reviews_dir"] == str(expected_reviews)
+    assert wt_chk["screenshots_dir"] == str(expected_screenshots)
+    assert wt_chk["local_reviews"]["local_dir"] == str(expected_local)
+    assert wt_chk["local_reviews"]["reviews_dir"] == str(expected_reviews)
+    assert wt_chk["local_reviews"]["screenshots_dir"] == str(expected_screenshots)
+    assert wt_chk["local_reviews"]["suggested_report_path"].startswith(
+        str(expected_reviews / "local-check-check-")
+    )
+    assert wt_chk["ui_verification"]["needs_visual_check"] is True
+
+    # 2. Backward-compatible fallback: legacy reports/screenshots in <state-dir>/reviews & <state-dir>/screenshots
+    #    are discovered when local/ is empty, and new local/ takes priority when populated!
+    (custom_state / "reviews").mkdir(parents=True, exist_ok=True)
+    (custom_state / "screenshots").mkdir(parents=True, exist_ok=True)
+    legacy_rep = custom_state / "reviews/local-check-legacy.md"
+    legacy_ss = custom_state / "screenshots/local-check-legacy.png"
+    legacy_rep.write_text("# Legacy report\n", encoding="utf-8")
+    legacy_ss.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    fallback_chk = json.loads(
+        run_py(
+            CHECK_IMPL,
+            wt,
+            "local-check",
+            "--project-root",
+            str(wt),
+            "--state-dir",
+            str(custom_state),
+        ).stdout
+    )
+    assert fallback_chk["local_reviews"]["existing_reports"] == [str(legacy_rep)]
+    assert fallback_chk["ui_verification"]["visual_evidence_files"] == [str(legacy_ss)]
+    assert fallback_chk["ui_verification"]["needs_visual_check"] is False
+
+    # Now write primary artifacts under <main-worktree>/docs/plans/local-check/local/...
+    # Verify priority ordering AND cross-worktree relative `fresh_test_report_exists` resolution!
+    expected_reviews.mkdir(parents=True, exist_ok=True)
+    expected_screenshots.mkdir(parents=True, exist_ok=True)
+    new_test_rep = expected_reviews / "local-check-test-aaaaaaaa.md"
+    new_ss = expected_screenshots / "local-check-desktop.png"
+    new_test_rep.write_text("# Primary test report\nPASS\n", encoding="utf-8")
+    new_ss.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    run_py(
+        TICKETS_SCRIPT,
+        wt,
+        "--project-root",
+        str(wt),
+        "--state-dir",
+        str(custom_state),
+        "verify",
+        "local-check",
+        "--stage",
+        "test",
+        "--verdict",
+        "pass",
+        "--report",
+        "docs/plans/local-check/local/reviews/local-check-test-aaaaaaaa.md",
+    )
+    commit_all(wt, "record test verification in wt")
+
+    pri_chk = json.loads(
+        run_py(
+            CHECK_IMPL,
+            wt,
+            "local-check",
+            "--project-root",
+            str(wt),
+            "--state-dir",
+            str(custom_state),
+        ).stdout
+    )
+    assert pri_chk["local_reviews"]["existing_reports"][0] == str(new_test_rep)
+    assert str(legacy_rep) in pri_chk["local_reviews"]["existing_reports"]
+    assert pri_chk["ui_verification"]["visual_evidence_files"][0] == str(new_ss)
+    assert pri_chk["local_reviews"]["fresh_independent_test"]["report_exists"] is True
+    assert pri_chk["local_reviews"]["fresh_independent_test"]["reusable_evidence"] is True
+
+    # 3. Worktree fingerprint & boundary immunity on main worktree (even without .gitignore):
+    git(repo, "merge", "-q", "--no-ff", "feat/local-check", "-m", "merge feat/local-check")
+    base_main_chk = json.loads(run_py(CHECK_IMPL, repo, "local-check", "--project-root", str(repo)).stdout)
+    fp0 = base_main_chk["git"]["worktree_fingerprint"]
+
+    # Write new reports, screenshots, evals, and backups inside docs/plans/local-check/local/**
+    (expected_reviews / "local-check-check-bbbbbbbb.md").write_text("# Audit\nPASS\n", encoding="utf-8")
+    (expected_local / "evals").mkdir(parents=True, exist_ok=True)
+    (expected_local / "evals/local-run.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (expected_local / "backups").mkdir(parents=True, exist_ok=True)
+    (expected_local / "backups/snapshot.bak").write_text("backup\n", encoding="utf-8")
+
+    immune_res = run_py(
+        CHECK_IMPL,
+        repo,
+        "local-check",
+        "--project-root",
+        str(repo),
+        "--strict",
+        "--enforce-role",
+        "implementation-checker",
+        "--expect-fingerprint",
+        fp0,
+    )
+    assert immune_res.returncode == 0, immune_res.stdout + immune_res.stderr
+    immune = json.loads(immune_res.stdout)
+    assert immune["git"]["worktree_fingerprint"] == fp0
+    assert immune["git"]["working_tree_dirty"] is False
+    assert immune["mandate_doc_drift"] == []
+    assert immune["boundaries"]["unplanned_files"] == []
+    assert immune["boundaries"]["protected_surface_hits"] == []
+    assert immune["role_boundary_check"]["ok"] is True
+
+
+def test_pretool_guard_local_dir_allowance_legacy_compat_and_traversal_blocking(repo: Path) -> None:
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "new",
+        "guard-local",
+        "--title",
+        "Guard local",
+        "--attach",
+        "--session",
+        "gl-1",
+    )
+    plan_dir = repo / "docs/plans/guard-local"
+    (plan_dir / "spec.md").write_text("# Spec\n", encoding="utf-8")
+    write_feature_plan_bundle(plan_dir, include_all_layers=True, prose_write_set=False)
+    commit_all(repo, "approve guard-local docs")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "mandate",
+        "guard-local",
+        "--doc",
+        "docs/plans/guard-local/spec.md",
+        "--task",
+        "TASK-001",
+    )
+    run_py(TICKETS_SCRIPT, repo, "--project-root", str(repo), "phase", "guard-local", "Executing")
+    run_py(
+        TICKETS_SCRIPT,
+        repo,
+        "--project-root",
+        str(repo),
+        "test-lock",
+        "guard-local",
+        "--lock",
+        "--reason",
+        "Lock tests during verification/rework",
+    )
+    commit_all(repo, "record guard-local mandate and test-lock")
+
+    wt = repo.parent / "wt-guard-local"
+    git(repo, "worktree", "add", "-q", str(wt), "-b", "feat/guard-local")
+
+    # Create a symlink inside local/ pointing outside to src/ to verify symlink traversal is blocked too!
+    local_dir = repo / "docs/plans/guard-local/local"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    escape_symlink = local_dir / "escape_src"
+    escape_symlink.symlink_to(repo / "src")
+
+    # 1. Read-only roles: allow Write & Bash into docs/plans/<id>/local/... (both main worktree & relative)
+    #    and legacy .codex/tickets/reviews/..., while blocking every `..`, symlink, and compound-command escape!
+    for ro_role in ("implementation-checker", "readiness-evaluator", "lite-verifier"):
+        for allowed_path in (
+            "docs/plans/guard-local/local/reviews/check.md",
+            "docs/plans/guard-local/local/screenshots/home.png",
+            "docs/plans/guard-local/local/evals/eval.json",
+            "docs/plans/guard-local/local/backups/pre.bak",
+            ".codex/tickets/reviews/legacy.md",
+            str(repo.resolve() / "docs/plans/guard-local/local/reviews/from-wt.md"),
+        ):
+            res = run_guard(
+                wt,
+                {"tool_name": "Write", "session_id": "gl-1", "tool_input": {"file_path": allowed_path}},
+                "--role",
+                ro_role,
+            )
+            assert res.returncode == 0, f"{ro_role} failed on allowed path {allowed_path}: {res.stderr}"
+
+        for allowed_cmd in (
+            "echo '# Report' > docs/plans/guard-local/local/reviews/check.md",
+            f"cat <<'EOF' > {repo.resolve()}/docs/plans/guard-local/local/reviews/heredoc.md\nrm -rf src/app.py\nEOF",
+            "echo 'ok' | tee docs/plans/guard-local/local/evals/log.txt",
+            "cp /tmp/shot.png docs/plans/guard-local/local/screenshots/shot.png",
+            "echo 'legacy' >> .codex/tickets/reviews/legacy.md",
+            "pytest tests/ -q 2>&1",
+        ):
+            res = run_guard(
+                wt,
+                {"tool_name": "Bash", "session_id": "gl-1", "tool_input": {"command": allowed_cmd}},
+                "--role",
+                ro_role,
+            )
+            assert res.returncode == 0, f"{ro_role} failed on allowed cmd {allowed_cmd}: {res.stderr}"
+
+        for escape_path in (
+            "docs/plans/guard-local/local/reviews/../../spec.md",
+            "docs/plans/guard-local/local/../../../../src/app.py",
+            ".codex/tickets/reviews/../../../src/app.py",
+            "docs/plans/guard-local/local",
+            str(escape_symlink / "app.py"),
+        ):
+            blk = run_guard(
+                repo,
+                {"tool_name": "Write", "session_id": "gl-1", "tool_input": {"file_path": escape_path}},
+                "--role",
+                ro_role,
+            )
+            assert blk.returncode == 2, f"{ro_role} failed to block {escape_path}"
+            assert "docs/plans/<ticket-id>/local/" in blk.stderr
+
+        for escape_cmd in (
+            "echo pwn > docs/plans/guard-local/local/reviews/../../spec.md",
+            "echo pwn > docs/plans/guard-local/local/../../../../src/app.py",
+            "echo pwn > .codex/tickets/reviews/../../../src/app.py",
+            "echo ok > docs/plans/guard-local/local/reviews/r.md && rm src/app.py",
+            "echo pwn | tee docs/plans/guard-local/local/../../../../src/app.py",
+            f"echo pwn > {escape_symlink}/app.py",
+        ):
+            blk = run_guard(
+                repo,
+                {"tool_name": "Bash", "session_id": "gl-1", "tool_input": {"command": escape_cmd}},
+                "--role",
+                ro_role,
+            )
+            assert blk.returncode == 2, f"{ro_role} failed to block bash {escape_cmd}"
+            assert "docs/plans/<ticket-id>/local/" in blk.stderr
+
+    # 2. independent-tester: allowed in tests/ and docs/plans/<id>/local/..., blocked on `..` escape to src/ or spec.md!
+    assert (
+        run_guard(
+            wt,
+            {
+                "tool_name": "Write",
+                "session_id": "gl-1",
+                "tool_input": {"file_path": str(repo.resolve() / "docs/plans/guard-local/local/screenshots/s.png")},
+            },
+            "--role",
+            "independent-tester",
+        ).returncode
+        == 0
+    )
+    assert (
+        run_guard(
+            repo,
+            {
+                "tool_name": "Bash",
+                "session_id": "gl-1",
+                "tool_input": {"command": "echo '# Test' > docs/plans/guard-local/local/reviews/test.md"},
+            },
+            "--role",
+            "independent-tester",
+        ).returncode
+        == 0
+    )
+    for it_escape in (
+        "docs/plans/guard-local/local/../../spec.md",
+        "docs/plans/guard-local/local/../../../../src/app.py",
+        "tests/../src/app.py",
+    ):
+        assert (
+            run_guard(
+                repo,
+                {"tool_name": "Write", "session_id": "gl-1", "tool_input": {"file_path": it_escape}},
+                "--role",
+                "independent-tester",
+            ).returncode
+            == 2
+        )
+    it_bash_escape = run_guard(
+        repo,
+        {
+            "tool_name": "Bash",
+            "session_id": "gl-1",
+            "tool_input": {"command": "echo bad > docs/plans/guard-local/local/../../../../src/app.py"},
+        },
+        "--role",
+        "independent-tester",
+    )
+    assert it_bash_escape.returncode == 2
+    assert "docs/plans/<ticket-id>/local/" in it_bash_escape.stderr
+
+    # 3. builder: allowed to save UI screenshots in local/screenshots/, but `..` escapes to Mandate, Protected
+    #    surface, or locked test files are all deterministically blocked!
+    assert (
+        run_guard(
+            repo,
+            {
+                "tool_name": "Write",
+                "session_id": "gl-1",
+                "tool_input": {"file_path": "docs/plans/guard-local/local/screenshots/ui-round1.png"},
+            },
+            "--role",
+            "builder",
+        ).returncode
+        == 0
+    )
+    for builder_escape in (
+        "docs/plans/guard-local/local/../spec.md",
+        "docs/plans/guard-local/local/reviews/../../spec.md",
+        "docs/plans/guard-local/local/../../../../src/auth.py",
+        "docs/plans/guard-local/local/../../../../tests/test_app.py",
+    ):
+        assert (
+            run_guard(
+                repo,
+                {"tool_name": "Edit", "session_id": "gl-1", "tool_input": {"file_path": builder_escape}},
+                "--role",
+                "builder",
+            ).returncode
+            == 2
+        )

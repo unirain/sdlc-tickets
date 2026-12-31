@@ -12,7 +12,7 @@ Local machine runtime state layer (never committed; shared by every worktree of 
     <main-worktree>/.codex/tickets/board/index.html
 
 Per-ticket local process artifact layer (never committed; gitignored via docs/plans/*/local/):
-    <main-worktree>/docs/plans/<ticket-id>/local/{reviews,screenshots,evals,backups}/
+    <main-worktree>/docs/plans/<ticket-id>/local/{reviews,screenshots,evals,backups,diagrams}/
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ SCHEMA_VERSION = 1
 PLANS_DIR = Path("docs/plans")
 EVENTS_DIRNAME = "ticket-events"
 LOCAL_DIRNAME = "local"
-LOCAL_SUBDIRS = ("reviews", "screenshots", "evals", "backups")
+LOCAL_SUBDIRS = ("reviews", "screenshots", "evals", "backups", "diagrams")
 TICKET_FILENAME = "ticket.md"
 KINDS = ("feature", "fix")
 PHASES = (
@@ -2809,6 +2809,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print ticket local/backups/ path.",
     )
     path_group.add_argument(
+        "--diagrams",
+        action="store_const",
+        dest="subdir",
+        const="diagrams",
+        help="Print ticket local/diagrams/ path (Archify working sources & interactive HTML).",
+    )
+    path_group.add_argument(
         "--subdir",
         choices=LOCAL_SUBDIRS,
         dest="subdir",
@@ -2861,7 +2868,7 @@ def main(argv: list[str] | None = None) -> int:
             if not tid:
                 if args.subdir:
                     raise TicketError(
-                        "Specify <ticket-id> when requesting --reviews, --screenshots, --evals, --backups, or --subdir"
+                        "Specify <ticket-id> when requesting --reviews, --screenshots, --evals, --backups, --diagrams, or --subdir"
                     )
                 if args.as_json:
                     emit_json({"state_dir": str(ctx.state_dir), "main_worktree": str(main_worktree_root(ctx))})
@@ -2881,6 +2888,7 @@ def main(argv: list[str] | None = None) -> int:
                             "screenshots_dir": str(local_root / "screenshots"),
                             "evals_dir": str(local_root / "evals"),
                             "backups_dir": str(local_root / "backups"),
+                            "diagrams_dir": str(local_root / "diagrams"),
                             "path": str(target),
                         }
                     )

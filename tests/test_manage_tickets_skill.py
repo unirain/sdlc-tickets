@@ -1153,29 +1153,41 @@ def test_ticket_local_dir_worktree_resolution_ignore_and_doctor_gitignore_warnin
     assert ok(worktree, "path", "feat-local", "--screenshots").strip() == str(expected_local / "screenshots")
     assert ok(worktree, "path", "feat-local", "--evals").strip() == str(expected_local / "evals")
     assert ok(worktree, "path", "feat-local", "--backups").strip() == str(expected_local / "backups")
+    assert ok(worktree, "path", "feat-local", "--diagrams").strip() == str(expected_local / "diagrams")
     assert ok(worktree, "path", "--ticket", "feat-local", "--subdir", "reviews").strip() == str(
         expected_local / "reviews"
+    )
+    assert ok(worktree, "path", "--ticket", "feat-local", "--subdir", "diagrams").strip() == str(
+        expected_local / "diagrams"
     )
     path_json = ok(worktree, "path", "feat-local", "--reviews", "--json")
     assert path_json["main_worktree"] == str(repo_real)
     assert path_json["local_dir"] == str(expected_local)
     assert path_json["reviews_dir"] == str(expected_local / "reviews")
     assert path_json["screenshots_dir"] == str(expected_local / "screenshots")
+    assert path_json["diagrams_dir"] == str(expected_local / "diagrams")
     assert path_json["path"] == str(expected_local / "reviews")
+
+    diagrams_json = ok(worktree, "path", "feat-local", "--diagrams", "--json")
+    assert diagrams_json["diagrams_dir"] == str(expected_local / "diagrams")
+    assert diagrams_json["path"] == str(expected_local / "diagrams")
 
     # Invalid invocations are cleanly rejected.
     assert run(worktree, "path", "--reviews").returncode == 2
+    assert run(worktree, "path", "--diagrams").returncode == 2
     assert run(worktree, "path", "../escape").returncode == 2
 
     # 3. Even before .gitignore includes docs/plans/*/local/, untracked/modified files under local/
     #    must NOT pollute load_tickets, uncommitted event checks, verification freshness, or phase Done!
-    for sub_name in ("reviews", "screenshots", "evals", "backups"):
+    for sub_name in ("reviews", "screenshots", "evals", "backups", "diagrams"):
         (expected_local / sub_name).mkdir(parents=True, exist_ok=True)
     report_path = expected_local / "reviews/feat-local-check-12345678.md"
     report_path.write_text("# Implementation Check\nPASS\n", encoding="utf-8")
     (expected_local / "screenshots/feat-local-home.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     (expected_local / "evals/broken.json").write_text("{not valid event json", encoding="utf-8")
     (expected_local / "backups/20260101T000000Z-abcdef.json").write_text("{bad backup", encoding="utf-8")
+    (expected_local / "diagrams/candidate.json").write_text("{not a ticket event", encoding="utf-8")
+    (expected_local / "diagrams/spec-arch.html").write_text("<html></html>\n", encoding="utf-8")
 
     listed = ok(repo, "list", "--all", "--json")
     assert listed["warnings"] == []
@@ -1223,3 +1235,51 @@ def test_ticket_local_dir_worktree_resolution_ignore_and_doctor_gitignore_warnin
     doc_after = ok(repo, "doctor")
     assert doc_after["ok"] is True
     assert not any("docs/plans/*/local/" in w for w in doc_after["warnings"])
+
+
+def test_export_archify_diagram_cli_validation(tmp_path: Path) -> None:
+    export_script = SCRIPT.parent / "export_archify_diagram.sh"
+    assert export_script.is_file()
+
+    help_res = subprocess.run(
+        ["bash", str(export_script), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_res.returncode == 0
+    assert "--preset" in help_res.stdout
+    assert "editorial" in help_res.stdout
+
+    missing_args = subprocess.run(
+        ["bash", str(export_script)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_args.returncode == 2
+
+    bad_preset = subprocess.run(
+        [
+            "bash",
+            str(export_script),
+            str(tmp_path / "missing.html"),
+            str(tmp_path / "out.png"),
+            "--preset",
+            "neon-pink",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_preset.returncode == 2
+    assert "preset" in bad_preset.stderr.lower()
+
+    missing_input = subprocess.run(
+        ["bash", str(export_script), str(tmp_path / "missing.html"), str(tmp_path / "out.png")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_input.returncode == 2
+    assert "not found" in missing_input.stderr.lower()

@@ -120,7 +120,7 @@ Both Antigravity (plugin root `hooks.json`) and Codex (`.codex/hooks.json`) run 
 - **Antigravity** (`SessionStart` via `--runtime antigravity`): resolves the target project from stdin `cwd` / `workspacePaths`, reads `conversationId`, and injects the bound Ticket context or open-ticket routing table via `injectSteps` (no-ops silently in non-Git folders without `docs/plans/`).
 - **Codex** (`SessionStart` on `startup|resume|compact`, `PreCompact` on `manual|auto`): bound sessions get their Ticket, Mandate, and latest assignment; unbound sessions get the session id, branch matches, and an open-ticket table for routing; `PreCompact` checkpoints the bound assignment to `.codex/tickets/checkpoints/`.
 
-The Hook never fails the session and never writes Ticket events. After compaction, reconcile the restored context with the conversation and run `handoff` for any missing progress. New or changed Codex Hooks must be trusted via `/hooks`; never claim Hook coverage when untrusted.
+The Hook never fails the session and never writes Ticket events. When `install.sh` wrote `.sdlc-tickets-install.json` alongside `manage-tickets`, `SessionStart` (and `doctor` / `check-update`) performs a local, zero-network check against the source repository's `HEAD` and surfaces a concise upgrade notice if the installed copy is behind (set `SDLC_TICKETS_SKIP_UPDATE_CHECK=1` to silence). After compaction, reconcile the restored context with the conversation and run `handoff` for any missing progress. New or changed Codex Hooks must be trusted via `/hooks`; never claim Hook coverage when untrusted.
 
 ## Conflict rules
 

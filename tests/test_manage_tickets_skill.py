@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -432,13 +433,21 @@ def test_master_branch_auto_detection(tmp_path: Path) -> None:
     assert state["not_on_main"] == 0
 
 
-def _run_installer(*args: str, home: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_installer(
+    *args: str,
+    home: Path | None = None,
+    registry: Path | None = None,
+    script: Path = INSTALL_SCRIPT,
+    cwd: Path = ROOT,
+) -> subprocess.CompletedProcess[str]:
     run_env = env()
     if home is not None:
         run_env["HOME"] = str(home)
+    if registry is not None:
+        run_env["SDLC_TICKETS_REGISTRY"] = str(registry)
     return subprocess.run(
-        ["bash", str(INSTALL_SCRIPT), *args],
-        cwd=ROOT,
+        ["bash", str(script), *args],
+        cwd=cwd,
         env=run_env,
         text=True,
         capture_output=True,
@@ -479,7 +488,8 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
     assert handlers[0]["command"].endswith(" hook --runtime antigravity")
 
     # 1. --agy --project installs only the Antigravity workspace plugin bundle.
-    agy_only = _run_installer("--agy", "--project", str(repo))
+    reg_file = tmp_path / "test-installs.json"
+    agy_only = _run_installer("--agy", "--project", str(repo), registry=reg_file)
     assert agy_only.returncode == 0, agy_only.stderr + agy_only.stdout
     plugin_dir = repo / ".agents/plugins/sdlc-tickets"
     assert (plugin_dir / "plugin.json").is_file()
@@ -517,7 +527,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    codex_only = _run_installer("--codex", "--project", str(codex_repo))
+    codex_only = _run_installer("--codex", "--project", str(codex_repo), registry=reg_file)
     assert codex_only.returncode == 0, codex_only.stderr + codex_only.stdout
     assert not (codex_repo / ".agents/plugins").exists()
     assert unrelated_skill.is_file()
@@ -527,7 +537,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         assert (skill_path / "SKILL.md").is_file()
 
     # Re-running is idempotent and preserves third-party hooks while adding PreToolUse guard.
-    codex_rerun = _run_installer("--codex", "--project", str(codex_repo))
+    codex_rerun = _run_installer("--codex", "--project", str(codex_repo), registry=reg_file)
     assert codex_rerun.returncode == 0, codex_rerun.stderr + codex_rerun.stdout
     codex_hooks = json.loads((codex_repo / ".codex/hooks.json").read_text(encoding="utf-8"))
     assert len(codex_hooks["hooks"]["PreToolUse"]) == 2
@@ -542,7 +552,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
         assert command.endswith(" hook")
 
     # --no-guard removes sdlc-tickets PreToolUse while preserving third-party PreToolUse and SessionStart/PreCompact.
-    no_guard_res = _run_installer("--codex", "--project", str(codex_repo), "--no-guard")
+    no_guard_res = _run_installer("--codex", "--project", str(codex_repo), "--no-guard", registry=reg_file)
     assert no_guard_res.returncode == 0, no_guard_res.stderr + no_guard_res.stdout
     ng_hooks = json.loads((codex_repo / ".codex/hooks.json").read_text(encoding="utf-8"))
     assert len(ng_hooks["hooks"]["PreToolUse"]) == 1
@@ -567,7 +577,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
     # 3. --codex --project --no-hooks skips .codex/hooks.json.
     no_hooks_repo = tmp_path / "no-hooks-repo"
     no_hooks_repo.mkdir()
-    no_hooks = _run_installer("--codex", "--project", str(no_hooks_repo), "--no-hooks")
+    no_hooks = _run_installer("--codex", "--project", str(no_hooks_repo), "--no-hooks", registry=reg_file)
     assert no_hooks.returncode == 0, no_hooks.stderr + no_hooks.stdout
     assert (no_hooks_repo / ".agents/skills/manage-tickets/scripts/tickets.py").is_file()
     assert not (no_hooks_repo / ".codex/hooks.json").exists()
@@ -575,7 +585,7 @@ def test_plugin_bundle_and_project_installer(repo: Path, tmp_path: Path) -> None
     # 4. --agy --codex --project installs plugin and symlinks .agents/skills/* without duplicating files.
     both_repo = tmp_path / "both-repo"
     both_repo.mkdir()
-    both = _run_installer("--agy", "--codex", "--project", str(both_repo))
+    both = _run_installer("--agy", "--codex", "--project", str(both_repo), registry=reg_file)
     assert both.returncode == 0, both.stderr + both.stdout
     assert (both_repo / ".agents/plugins/sdlc-tickets/plugin.json").is_file()
     for skill in expected_skills:
@@ -1283,3 +1293,254 @@ def test_export_archify_diagram_cli_validation(tmp_path: Path) -> None:
     )
     assert missing_input.returncode == 2
     assert "not found" in missing_input.stderr.lower()
+
+
+def test_plugin_update_detection_registry_discover_and_upgrade_all(tmp_path: Path) -> None:
+    # Build an isolated copy of the plugin source repository with its own Git history.
+    src_repo = tmp_path / "sdlc-tickets-src"
+    shutil.copytree(
+        ROOT,
+        src_repo,
+        ignore=shutil.ignore_patterns(".git", ".pytest_cache", "__pycache__", ".archify", "*.pyc"),
+    )
+    git(src_repo, "init", "-q", "-b", "master")
+    commit_all(src_repo, "initial plugin source")
+    initial_sha = git(src_repo, "rev-parse", "HEAD")
+    src_installer = src_repo / "scripts/install.sh"
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    proj_both = workspace / "proj-both"
+    proj_codex = workspace / "proj-codex"
+    for p in (proj_both, proj_codex):
+        p.mkdir()
+        git(p, "init", "-q", "-b", "main")
+        (p / "README.md").write_text(f"# {p.name}\n", encoding="utf-8")
+        commit_all(p, "init")
+
+    reg_file = tmp_path / "registry" / "installs.json"
+
+    # 1. Install into two repos with different target/flag combinations.
+    r1 = _run_installer(
+        "--agy", "--codex", "--project", str(proj_both),
+        registry=reg_file, script=src_installer, cwd=src_repo,
+    )
+    assert r1.returncode == 0, r1.stderr + r1.stdout
+    r2 = _run_installer(
+        "--codex", "--no-guard", "--project", str(proj_codex),
+        registry=reg_file, script=src_installer, cwd=src_repo,
+    )
+    assert r2.returncode == 0, r2.stderr + r2.stdout
+
+    meta_both = json.loads(
+        (proj_both / ".agents/plugins/sdlc-tickets/skills/manage-tickets/.sdlc-tickets-install.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert meta_both["source_commit"] == initial_sha
+    assert meta_both["targets"] == ["agy", "codex"]
+    assert str(src_installer) in meta_both["upgrade_command"]
+
+    installed_script = proj_both / ".agents/skills/manage-tickets/scripts/tickets.py"
+
+    # Fresh install reports up_to_date and no SessionStart/doctor update notice.
+    chk_fresh = subprocess.run(
+        [sys.executable, str(installed_script), "check-update"],
+        cwd=proj_both,
+        env=env(),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(chk_fresh.stdout)["status"] == "up_to_date"
+
+    hook_fresh = subprocess.run(
+        [sys.executable, str(installed_script), "hook", "--runtime", "codex"],
+        cwd=proj_both,
+        input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "u-1"}),
+        env=env(),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "[Plugin update available]" not in json.loads(hook_fresh.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    # 2. Advance the plugin source repository by one commit.
+    (src_repo / "README.md").write_text(
+        (src_repo / "README.md").read_text(encoding="utf-8") + "\n<!-- release bump -->\n",
+        encoding="utf-8",
+    )
+    commit_all(src_repo, "feat: upstream plugin improvement")
+    new_sha = git(src_repo, "rev-parse", "HEAD")
+
+    # check-update detects 1 commit behind.
+    chk_behind = json.loads(
+        subprocess.run(
+            [sys.executable, str(installed_script), "check-update"],
+            cwd=proj_both,
+            env=env(),
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
+    assert chk_behind["status"] == "outdated"
+    assert chk_behind["behind_commits"] == 1
+    assert chk_behind["installed_commit"] == initial_sha
+    assert chk_behind["latest_commit"] == new_sha
+
+    # Both Codex and Antigravity SessionStart hooks surface the upgrade banner (unbound & bound).
+    hook_codex = json.loads(
+        subprocess.run(
+            [sys.executable, str(installed_script), "hook", "--runtime", "codex"],
+            cwd=proj_both,
+            input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "u-2"}),
+            env=env(),
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
+    codex_ctx = hook_codex["hookSpecificOutput"]["additionalContext"]
+    assert "[Plugin update available]" in codex_ctx
+    assert "1 commit(s) behind" in codex_ctx
+    assert meta_both["upgrade_command"] in codex_ctx
+
+    # Bound ticket session on Antigravity also surfaces the notice.
+    subprocess.run(
+        [
+            sys.executable,
+            str(installed_script),
+            "new",
+            "demo-ticket",
+            "--title",
+            "Demo",
+            "--attach",
+            "--session",
+            "agy-conv-1",
+        ],
+        cwd=proj_both,
+        env=env(),
+        check=True,
+        capture_output=True,
+    )
+    hook_agy = json.loads(
+        subprocess.run(
+            [sys.executable, str(installed_script), "hook", "--runtime", "antigravity"],
+            cwd=proj_both,
+            input=json.dumps(
+                {
+                    "hookEventName": "SessionStart",
+                    "conversationId": "agy-conv-1",
+                    "cwd": str(proj_both),
+                }
+            ),
+            env=env(),
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
+    agy_ctx = hook_agy["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "[Plugin update available]" in agy_ctx
+    assert "demo-ticket" in agy_ctx
+
+    # SDLC_TICKETS_SKIP_UPDATE_CHECK=1 silences the notice.
+    hook_silenced = json.loads(
+        subprocess.run(
+            [sys.executable, str(installed_script), "hook", "--runtime", "codex"],
+            cwd=proj_both,
+            input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "session_id": "u-3"}),
+            env={**env(), "SDLC_TICKETS_SKIP_UPDATE_CHECK": "1"},
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
+    assert "[Plugin update available]" not in hook_silenced["hookSpecificOutput"]["additionalContext"]
+
+    # doctor reports a non-blocking plugin update warning.
+    doc_behind = json.loads(
+        subprocess.run(
+            [sys.executable, str(installed_script), "doctor"],
+            cwd=proj_both,
+            env=env(),
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
+    assert doc_behind["ok"] is True
+    assert doc_behind["plugin_update"]["status"] == "outdated"
+    assert any("sdlc-tickets" in w and "behind" in w for w in doc_behind["warnings"])
+
+    # 3. --list-installs --json shows both registered repos outdated.
+    listed = _run_installer("--list-installs", "--json", registry=reg_file, script=src_installer, cwd=src_repo)
+    assert listed.returncode == 0, listed.stderr
+    listed_data = json.loads(listed.stdout)
+    by_proj = {item["project_dir"]: item for item in listed_data["installs"]}
+    assert by_proj[str(proj_both.resolve())]["status"] == "outdated"
+    assert by_proj[str(proj_both.resolve())]["behind_commits"] == 1
+    assert by_proj[str(proj_codex.resolve())]["no_guard"] is True
+
+    # 4. --upgrade-all --dry-run previews without modifying files.
+    dry = _run_installer("--upgrade-all", "--dry-run", registry=reg_file, script=src_installer, cwd=src_repo)
+    assert dry.returncode == 0, dry.stderr
+    assert "[would-upgrade]" in dry.stdout
+    meta_still_old = json.loads(
+        (proj_both / ".agents/plugins/sdlc-tickets/skills/manage-tickets/.sdlc-tickets-install.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert meta_still_old["source_commit"] == initial_sha
+
+    # 5. --upgrade-all updates both repos, preserves --no-guard, and clears update alerts.
+    upg = _run_installer("--upgrade-all", registry=reg_file, script=src_installer, cwd=src_repo)
+    assert upg.returncode == 0, upg.stderr + upg.stdout
+    assert "upgraded=2" in upg.stdout
+
+    chk_after = json.loads(
+        subprocess.run(
+            [sys.executable, str(installed_script), "check-update"],
+            cwd=proj_both,
+            env=env(),
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
+    assert chk_after["status"] == "up_to_date"
+    assert chk_after["installed_commit"] == new_sha
+
+    codex_hooks_after = json.loads((proj_codex / ".codex/hooks.json").read_text(encoding="utf-8"))
+    assert "PreToolUse" not in codex_hooks_after["hooks"]
+
+    # 6. --discover finds legacy/unregistered repos, detects flags, and skips linked worktrees.
+    linked_wt = workspace / "proj-both-wt"
+    git(proj_both, "worktree", "add", "-q", str(linked_wt), "-b", "feat/wt")
+    (proj_both / ".agents/plugins/sdlc-tickets/skills/manage-tickets/.sdlc-tickets-install.json").unlink()
+    reg_file.unlink()
+
+    disc = _run_installer("--discover", str(workspace), registry=reg_file, script=src_installer, cwd=src_repo)
+    assert disc.returncode == 0, disc.stderr + disc.stdout
+    assert "Discovered 2 project install(s)" in disc.stdout
+    disc_reg = json.loads(reg_file.read_text(encoding="utf-8"))
+    disc_map = {e["project_dir"]: e for e in disc_reg["installs"]}
+    assert str(linked_wt.resolve()) not in disc_map
+    assert disc_map[str(proj_both.resolve())]["targets"] == ["agy", "codex"]
+    assert disc_map[str(proj_codex.resolve())]["targets"] == ["codex"]
+    assert disc_map[str(proj_codex.resolve())]["no_guard"] is True
+
+    # 7. --upgrade-all --prune removes deleted repos and --unregister removes remaining ones.
+    git(proj_both, "worktree", "remove", "--force", str(linked_wt))
+    shutil.rmtree(proj_codex)
+    pruned = _run_installer("--upgrade-all", "--prune", registry=reg_file, script=src_installer, cwd=src_repo)
+    assert pruned.returncode == 0, pruned.stderr + pruned.stdout
+    assert "[pruned]" in pruned.stdout
+    assert "missing=1" in pruned.stdout
+    after_prune = json.loads(reg_file.read_text(encoding="utf-8"))
+    assert len(after_prune["installs"]) == 1
+
+    unreg = _run_installer("--unregister", str(proj_both), registry=reg_file, script=src_installer, cwd=src_repo)
+    assert unreg.returncode == 0, unreg.stderr
+    assert json.loads(reg_file.read_text(encoding="utf-8"))["installs"] == []

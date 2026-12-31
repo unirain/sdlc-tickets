@@ -70,7 +70,7 @@
 | `skills/board/` | 看板入口 skill：`/sdlc-tickets:board` 一条命令生成并打开看板，也说明实时 `serve` 与发布方式。 |
 | `evals/` & `.github/workflows/` | 插件自身的确定性回归 Eval 套件与双路 CI（`ci.yml` 零成本确定性测试与 Eval；`agent-evals.yml` 配置路径触发与每日定时回归门禁）。 |
 | `codex/hooks.json.template` | Codex `SessionStart`、`PreCompact` 与默认 `PreToolUse` 护栏 Hook 模板（`install.sh --no-guard` 可跳过护栏）。 |
-| `scripts/install.sh` | 一键安装脚本，支持通过 `--codex` / `--agy` 区分目标运行时，并支持 `--project <path>` 与 `--global` 安装。 |
+| `scripts/install.sh` | 一键安装、本地注册表管理与批量升级脚本，支持 `--codex` / `--agy`、`--project` / `--global`、`--discover`、`--list-installs`、`--upgrade-all` 与安装指纹写入。 |
 
 ## 存储架构与 Worktree 连续性保证
 
@@ -147,6 +147,31 @@ Antigravity 自动发现并启用工作区 `.agents/plugins/` 或全局 `~/.gemi
 
 # 全局双端安装：分别安装到 ~/.gemini/config/plugins/sdlc-tickets/ 与 ~/.agents/skills/（并合并 ~/.codex/hooks.json）
 ./sdlc-tickets/scripts/install.sh --agy --codex --global
+```
+
+#### 多仓库批量升级与自动更新提醒
+
+每次通过 `scripts/install.sh` 安装时，会自动完成两件事：
+1. 在目标安装目录的 `manage-tickets/.sdlc-tickets-install.json` 写入来源仓库路径、安装 commit 与升级命令；
+2. 将该目标仓库及安装参数登记到本机 `~/.config/sdlc-tickets/installs.json`（可用 `SDLC_TICKETS_REGISTRY` 覆盖，或传 `--no-register` 跳过）。
+
+当本机 `sdlc-tickets` 源码仓库产生新提交后：
+- **被动自动提醒**：在任意已安装仓库打开新会话时，`SessionStart` Hook（Antigravity / Codex / Claude Code）会在 `<10ms` 内完成纯本地比对（无网络请求），落后时直接提示落后提交数与一键升级命令；`tickets.py doctor` 与 `tickets.py check-update` 也会同步报告（设 `SDLC_TICKETS_SKIP_UPDATE_CHECK=1` 可静默）。
+- **主动一键批量升级**：
+
+```bash
+# 首次纳管历史已安装的本地仓库（自动识别 --agy / --codex / --no-hooks / --no-guard，跳过临时 worktree）
+./sdlc-tickets/scripts/install.sh --discover ~/workspace
+
+# 查看所有已登记仓库的版本与落后提交数
+./sdlc-tickets/scripts/install.sh --list-installs
+
+# 预览并一键升级所有落后仓库（保留各自原有参数；--prune 可清理已删除目录）
+./sdlc-tickets/scripts/install.sh --upgrade-all --dry-run
+./sdlc-tickets/scripts/install.sh --upgrade-all --prune
+
+# 移除不再同步的仓库登记（不删仓库内文件）
+./sdlc-tickets/scripts/install.sh --unregister /path/to/your-repo
 ```
 
 ### 3. Claude Code
@@ -265,6 +290,7 @@ $TICKETS verify <id> --stage check --tier lite|standard|strict --verdict pass|pa
 $TICKETS followup <id> --open "修复边界问题"
 $TICKETS integrate <id> --branch <feat-branch>
 $TICKETS doctor --before-cleanup /path/to/worktree
+$TICKETS check-update             # 检查当前安装副本是否落后于本机 sdlc-tickets 源码仓库
 
 # 确定性实现前检与角色写边界校验（由 lite-verifier / implementation-check / independent-test 调用）
 SKILLS_ROOT=".agents/skills"  # 或 .agents/plugins/sdlc-tickets/skills

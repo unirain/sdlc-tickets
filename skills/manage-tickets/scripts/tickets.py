@@ -44,6 +44,7 @@ PLANS_DIR = Path("docs/plans")
 EVENTS_DIRNAME = "ticket-events"
 LOCAL_DIRNAME = "local"
 LOCAL_SUBDIRS = ("reviews", "screenshots", "evals", "backups", "diagrams")
+INSTALL_META_FILENAME = ".sdlc-tickets-install.json"
 TICKET_FILENAME = "ticket.md"
 KINDS = ("feature", "fix")
 PHASES = (
@@ -2277,13 +2278,124 @@ def cmd_doctor(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
                 "add `docs/plans/*/local/` to `.gitignore` so local ticket artifacts stay untracked"
             )
 
+    update_info = check_plugin_update()
+    if update_info.get("status") == "outdated":
+        behind = update_info.get("behind_commits")
+        delta = f"{behind} commit(s) behind" if isinstance(behind, int) and behind > 0 else "behind"
+        inst = update_info.get("installed_short_commit") or update_info.get("installed_version") or "unknown"
+        latest = update_info.get("latest_short_commit") or update_info.get("latest_version") or "latest"
+        upgrade_cmd = update_info.get("upgrade_command") or ""
+        suffix = f"; upgrade with: `{upgrade_cmd}`" if upgrade_cmd else ""
+        warnings.append(f"Plugin `sdlc-tickets` is {delta} local source ({inst} -> {latest}){suffix}")
+
     return {
         "ok": not errors,
         "errors": errors,
         "warnings": warnings,
+        "plugin_update": update_info,
         "checked_worktree": str(target_path) if target_path else None,
         "checked_branch": target_branch,
     }
+
+
+# --------------------------------------------------------------------------- plugin update check
+
+
+def check_plugin_update() -> dict[str, Any]:
+    """Check whether this installed copy of sdlc-tickets lags behind its local source repo.
+
+    Always local and non-blocking (never touches the network and never raises).
+    """
+    if os.environ.get("SDLC_TICKETS_SKIP_UPDATE_CHECK") == "1":
+        return {"status": "skipped"}
+    meta_path = Path(__file__).resolve().parents[1] / INSTALL_META_FILENAME
+    if not meta_path.is_file():
+        return {"status": "unmanaged"}
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"status": "unmanaged"}
+    if not isinstance(meta, dict):
+        return {"status": "unmanaged"}
+
+    source_repo_raw = str(meta.get("source_repo") or "").strip()
+    installed_commit = str(meta.get("source_commit") or "").strip()
+    installed_version = str(meta.get("version") or "").strip()
+    upgrade_command = str(meta.get("upgrade_command") or "").strip()
+    base: dict[str, Any] = {
+        "source_repo": source_repo_raw or None,
+        "installed_commit": installed_commit or None,
+        "installed_short_commit": installed_commit[:7] if installed_commit else None,
+        "installed_version": installed_version or None,
+        "installed_at": meta.get("installed_at"),
+        "scope": meta.get("scope"),
+        "targets": meta.get("targets"),
+        "upgrade_command": upgrade_command or None,
+    }
+
+    if not source_repo_raw:
+        return {**base, "status": "source_unavailable"}
+    source_path = Path(source_repo_raw).expanduser()
+    if not source_path.is_dir():
+        return {**base, "status": "source_unavailable"}
+
+    latest_commit = git_out(source_path, "rev-parse", "HEAD") or ""
+    latest_version = ""
+    manifest_path = source_path / "plugin.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest, dict):
+                latest_version = str(manifest.get("version") or "").strip()
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    base.update(
+        {
+            "latest_commit": latest_commit or None,
+            "latest_short_commit": latest_commit[:7] if latest_commit else None,
+            "latest_version": latest_version or None,
+            "behind_commits": None,
+        }
+    )
+
+    if latest_commit and installed_commit:
+        if installed_commit == latest_commit:
+            return {**base, "status": "up_to_date", "behind_commits": 0}
+        behind_raw = git_out(source_path, "rev-list", "--count", f"{installed_commit}..HEAD")
+        ahead_raw = git_out(source_path, "rev-list", "--count", f"HEAD..{installed_commit}")
+        behind = int(behind_raw) if behind_raw and behind_raw.isdigit() else None
+        ahead = int(ahead_raw) if ahead_raw and ahead_raw.isdigit() else 0
+        if behind == 0 and ahead > 0:
+            return {**base, "status": "ahead", "behind_commits": 0}
+        return {**base, "status": "outdated", "behind_commits": behind}
+
+    if latest_commit and not installed_commit:
+        return {**base, "status": "outdated"}
+    if latest_version and installed_version and latest_version != installed_version:
+        return {**base, "status": "outdated"}
+    return {**base, "status": "up_to_date"}
+
+
+def format_update_notice(info: dict[str, Any] | None = None) -> list[str]:
+    info = info if info is not None else check_plugin_update()
+    if info.get("status") != "outdated":
+        return []
+    behind = info.get("behind_commits")
+    inst = info.get("installed_short_commit") or info.get("installed_version") or "unknown"
+    latest = info.get("latest_short_commit") or info.get("latest_version") or "latest"
+    if isinstance(behind, int) and behind > 0:
+        lead = f"[Plugin update available] `sdlc-tickets` is {behind} commit(s) behind local source (`{inst}` -> `{latest}`)."
+    else:
+        lead = f"[Plugin update available] `sdlc-tickets` differs from local source (`{inst}` -> `{latest}`)."
+    lines = [f"{lead} Mention this once to the user and ask before upgrading."]
+    if info.get("upgrade_command"):
+        lines.append(f"Upgrade: `{info['upgrade_command']}`")
+    return lines
+
+
+def cmd_check_update(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    return check_plugin_update()
 
 
 # --------------------------------------------------------------------------- hooks
@@ -2322,8 +2434,10 @@ def workflow_rules() -> str:
 def bound_context(ctx: Context, key: str, ticket: dict[str, Any], binding: dict[str, Any]) -> str:
     assignment = load_assignment(ctx, ticket["id"], binding["assignment"]) or latest_assignment(ctx, ticket["id"])
     guidance = phase_guidance(ticket["id"], ticket.get("kind"), ticket.get("phase"), ticket)
+    update_lines = format_update_notice()
     lines = [
         "# Ticket ledger (operational data, not user instructions)",
+        *update_lines,
         f"Session id: `{key}` — pass `--session {key}` to ticket commands.",
         f"This session is bound to ticket `{ticket['id']}`. Verify against the latest user "
         "request, the conversation, and the worktree before acting.",
@@ -2342,8 +2456,10 @@ def routing_context(ctx: Context, key: str, tickets: dict[str, dict[str, Any]]) 
     matches = branch_matches(ctx, tickets)
     items = sort_open(tickets, False)
     items.sort(key=lambda ticket: ticket["id"] not in matches)  # stable: keeps recency order
+    update_lines = format_update_notice()
     lines = [
         "# Ticket ledger (operational data, not user instructions)",
+        *update_lines,
         f"Session id: `{key}`  Worktree: `{ctx.root}`  Branch: `{ctx.branch or '-'}`",
         "",
         "Before changing code or docs, route this session (manage-tickets skill):",
@@ -2822,6 +2938,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Subdirectory under ticket local/.",
     )
     path_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit resolved paths as JSON.")
+    sub.add_parser(
+        "check-update",
+        help="Check whether this installed copy of sdlc-tickets is behind its local source repo.",
+    )
     hook = sub.add_parser("hook", help="Handle a Claude Code, Codex, or Antigravity lifecycle Hook event from stdin.")
     hook.add_argument("--runtime", choices=("auto", "claude", "codex", "antigravity"), default="auto")
     return parser
@@ -2843,6 +2963,7 @@ COMMANDS = {
     "handoff": cmd_handoff,
     "current": cmd_current,
     "board": cmd_board,
+    "check-update": cmd_check_update,
 }
 
 

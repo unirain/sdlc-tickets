@@ -90,7 +90,8 @@
      ├── reviews/        # intent/spec/plan readiness-eval、independent-test、implementation-check、lite-verifier 报告
      ├── screenshots/    # UI 验收截图
      ├── evals/          # 本地评测 JSON/产物
-     └── backups/        # 发布前备份快照等
+     ├── backups/        # 发布前备份快照等
+     └── diagrams/       # 可选 /archify 作图源 candidate.json、交互式 HTML 与 finalize 回执（静态内嵌图导出至 docs/plans/<ticket-id>/diagrams/）
      ```
    - **目标仓库 `.gitignore` 配置**：建议在业务仓库 `.gitignore` 中同时忽略上述两类本地目录（`tickets.py doctor` 在缺少 `docs/plans/*/local/` 忽略规则时会给出非阻断提醒，且即使暂未配置也不会误触发陈旧验证或未规划文件告警）：
      ```gitignore
@@ -259,7 +260,7 @@ $TICKETS test-lock <id> --unlock --reason "人工授权更新预期断言"   # �
 $TICKETS branch <id> --task TASK-001 --purpose "..."
 $TICKETS task <id> TASK-001 --status Done --commit <sha>
 $TICKETS path                     # 输出机器运行态目录 <main-worktree>/.codex/tickets
-$TICKETS path <id> [--reviews|--screenshots|--evals|--backups|--json]  # 输出该 Ticket 在主 worktree 下的 local/ 目录
+$TICKETS path <id> [--reviews|--screenshots|--evals|--backups|--diagrams|--json]  # 输出该 Ticket 在主 worktree 下的 local/ 目录
 $TICKETS verify <id> --stage check --tier lite|standard|strict --verdict pass|pass-with-followups|fail-rework|fail-drift --scope full --evaluator-mode isolated-subagent --report docs/plans/<id>/local/reviews/<id>-check-<sha8>.md [--eval-case evals/<id>.json] [--blocker "..."] [--drift-item "..."] [--affected-task TASK-001] [--sync-phase] --note "..."
 $TICKETS followup <id> --open "修复边界问题"
 $TICKETS integrate <id> --branch <feat-branch>

@@ -4,7 +4,7 @@ Apply this guide to a project/product specification or any change that alters th
 
 ## Architecture baseline
 
-Specify the target system at the component and contract level. Include a concise diagram when relationships or event flow would otherwise be ambiguous. Cover:
+Specify the target system at the component and contract level. Include a concise diagram when relationships or event flow would otherwise be ambiguous (see [visual-diagrams.md](visual-diagrams.md) for optional deferred `/archify` rendering, `light` + `editorial` styling, visual checks, and `local/diagrams/` vs. `diagrams/` storage). Cover:
 
 - control plane and tenant/data plane;
 - client applications, APIs, services, workers, and schedulers;

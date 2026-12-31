@@ -38,7 +38,7 @@ Last updated: [Date]
 
 ## Architecture Overview
 
-[Target components, responsibilities, boundaries, trust zones, data/event flow, and a diagram when useful.]
+[Target components, responsibilities, boundaries, trust zones, data/event flow, and a compact Mermaid or optional embedded diagram under ./diagrams/spec-*.png when useful.]
 
 ## Tenancy and Isolation Model
 

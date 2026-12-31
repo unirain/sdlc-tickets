@@ -46,7 +46,7 @@ Last updated: [Date]
 - Critical path: [Ordered IDs and reason]
 - Cycles: None
 - Hidden/unverified dependencies: [None or list]
-- Graph: [Compact Mermaid or dependency table]
+- Graph: [Compact Mermaid, dependency table, or optional embedded diagram under ./diagrams/plan-*.png]
 
 ## Phase Plan and Gates
 
